@@ -105,7 +105,9 @@ constexpr int kStallHardDeadlineMs = 20000;
     basalt::platform::arm_hard_exit_deadline(code, deadline_ms);
     last_look(code == kStallExit ? "stall" : "error");
     release_gpu_waits(basalt::log::stream());
-    std::fflush(stdout);
+    // A stalled writer may hold stdout's lock indefinitely. The server discards the
+    // interrupted reply on a watchdog exit, so only flush the diagnostic stream then.
+    if (code != kStallExit) std::fflush(stdout);
     std::fflush(basalt::log::stream());
     basalt::platform::hard_exit(code);
 }
