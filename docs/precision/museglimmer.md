@@ -59,7 +59,7 @@ On compute capability 8.x the products run W8A8 on the int8 tensor cores: each w
 its row's largest magnitude / 127, and the activations (MLP and attention, no static scales) are rounded the same way per token.
 A product's rms error against the exact one is 0.14 to 0.44 times the W4A4 product's. Over quality suite v2, each conversation of
 up to 8,000 tokens read as one prompt up to its last 256 scored rows (349,041 tokens) and those rows scored by decode, 410
-conversations and 96,879 rows, `--kv int8`, `--spec 0`, against BF16 and paired with the W4A4 products such a card ran before:
+conversations and 96,879 rows, `--kv int8`, `--spec 0`, on compute capability 8.9, against BF16 and paired with the W4A4 products that card ran before:
 mean KLD 0.04061 against 0.04151 (-0.00090, 95% -0.00136 to -0.00044), top-1 94.38% against 94.35% (+0.03 points, -0.07 to
 +0.12), NLL -0.0025 (-0.0033 to -0.0017).
 
