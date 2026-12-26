@@ -266,6 +266,8 @@ int main(int argc, char** argv) {
     weights_and_product(128, 256, 40, g);
     weights_and_product(256, 6656, 70, g);
     weights_and_product(256, 19968, 70, g);
+    weights_and_product(19968, 6656, 12, g);   // the model's gate or up projection, and its down projection
+    weights_and_product(6656, 19968, 12, g);
     widths(8704, 6656, 2048, g);
     widths(6656, 19968, 2048, g);
     gated(5, 256, g), gated(64, 19968, g);
