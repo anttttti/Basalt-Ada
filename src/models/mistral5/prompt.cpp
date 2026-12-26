@@ -1093,6 +1093,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         cudaMemcpyAsync(route_act_, lat, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);
         lat = reinterpret_cast<const float*>(route_act_);
     }
+    // Nor may the products write before the second card's copy of the latents has left (experts_peer).
+    if (pr_.active) cudaStreamWaitEvent(st, pr_.sent[(pr_.calls - 1) & 1], 0);
     if (routed_only_) return routed_experts(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % stage_layers_], 0);
     if (mx4 && int8) {
