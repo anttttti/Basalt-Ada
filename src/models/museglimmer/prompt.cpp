@@ -1,7 +1,10 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -236,13 +239,44 @@ bool PromptPath::set_constants() {
     return false;
 }
 
-const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+// The chunk's token ids (none for a picture's rows) and positions onto the card, every call checked: a refused one
+// throws once the stream is drained, and a stream that cannot be drained ends the engine with its buffers in use.
+const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const auto check = [&](cudaError_t status, const char* operation, bool reuse = false) {
+        if (status == cudaSuccess) return;
+        const auto retire = [&](const char* pending, cudaError_t wait) {
+            try {
+                basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)", operation,
+                                   core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+            } catch (...) {
+                // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
+            }
+            core::end_engine(1);
+        };
+        (void) cudaGetLastError();
+        // The previous uploads may be on a different stream from this chunk.
+        if (reuse) {
+            if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+        }
+        // A refused copy or record can leave earlier work using the host and device buffers.
+        if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
+            (void) cudaGetLastError();
+            wait = cudaStreamSynchronize(st);
+            if (wait != cudaSuccess) retire("the prompt stream", wait);
+        }
+        throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+    };
+    check(cudaEventSynchronize(staged_), "reuse wait", true);
+    if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const size_t bytes = (size_t) rows * sizeof(*io_h_);
+    if (tokens) check(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), "token copy");
+    check(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), "position copy");
+    check(cudaEventRecord(staged_, st), "completion record");
     return io_ + kChunk;
 }
+
+const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) { return stage(nullptr, rows, pos0, st); }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
     const int E = m_->geo().n_embd;
@@ -256,16 +290,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
                        int l1) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    }
-    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const int32_t* pos = stage(tokens, rows, pos0, st);
     embed_tokens(m, io_, rows, x_, st);
-    const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 

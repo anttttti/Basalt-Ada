@@ -79,6 +79,7 @@ public:
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
+    const int32_t* stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
