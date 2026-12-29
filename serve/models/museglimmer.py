@@ -425,6 +425,8 @@ class GlimmerParser:
                 return True
             return False
         if self.call is not None and not self.first:
+            if s.startswith((M_EOM, M_EOT, M_START)) and self._end_message(out):   # cut off, nothing stray: closed
+                return True
             self.call, self.raw, self.started = None, "", False
             self.sub = "discard"
             return True

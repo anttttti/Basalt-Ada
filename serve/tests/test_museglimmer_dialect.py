@@ -207,6 +207,14 @@ class Parse(unittest.TestCase):
                     streamed = "".join(e.text for e in events if e.kind == "tool_args")
                     self.assertEqual(streamed, '{"city":"before"' if stream else "", (tail, stream, chunk))
 
+    def test_a_call_cut_at_the_turn_end_after_a_parameter_closes_its_arguments(self):
+        reply = (' to=get_weather' + MESSAGE + CALLS + '<atem:invoke name="get_weather">'
+                 '<atem:parameter name="city">Paris</atem:parameter>\n' + EOT)
+        for chunk in (None, 1, 7):
+            events = parse(reply, chunk, WEATHER)
+            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"city":"Paris"}', chunk)
+            self.assertFalse([e for e in events if e.kind == "tool_call"], chunk)
+
     def test_bad_parameter_tail_does_not_consume_the_next_message(self):
         block = (' to=get_weather' + MESSAGE + CALLS + '<atem:invoke name="get_weather">'
                  '<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
