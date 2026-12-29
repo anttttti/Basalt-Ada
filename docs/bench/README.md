@@ -22,8 +22,9 @@ What the page does:
   hardware, model and quant, engine and version, drafter, engine arguments or flags, and every result. The best result
   of each row is bold, each later run shows its difference in % against the first column, and settings that are the
   same for every run are grey. The address bar keeps the selection (`?cmp=`), so a comparison can be linked: a legacy
-  row's id comes from its section, engine, model, quant, note, flags, GPU and contributor, so a link survives rows added above it, and a row that is
-  later changed drops out of the link instead of turning into another run. **Copy as Markdown table** gives the same table for an issue or a discussion.
+  row's id comes from the whole row as written plus its section's set-up (version, hardware, command), so a link survives rows
+  added above it, a row that is later changed drops out of the link instead of turning into another run, and only identical
+  rows share an id (with a counter). A link that names a run twice shows it once. **Copy as Markdown table** gives the same table for an issue or a discussion.
 - Repeat a run: every row's details have **⤓ Download set-up** and **Copy set-up**. Both give a Markdown how-to with a
   YAML block at the top (hardware, model and quant, engine version and commit, engine arguments or command, and the
   results), so a user or a coding agent can repeat the run on their own card and compare. For a community run it

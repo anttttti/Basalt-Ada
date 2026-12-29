@@ -222,7 +222,7 @@ async function load() {
   S.rows = all;
   for (const f of FIELDS) S.f[f] = URLP.get(f) || '';
   if (LOCK_GPU) S.f.gpu_label = LOCK_GPU;
-  const ids = new Set(all.map((r) => r.id)); S.cmp = (URLP.get('cmp') || '').split(',').filter((x) => ids.has(x)).slice(0, CMP_MAX);
+  const ids = new Set(all.map((r) => r.id)); S.cmp = [...new Set((URLP.get('cmp') || '').split(',').filter((x) => ids.has(x)))].slice(0, CMP_MAX); // a run once, however often the link names it
   init();
 }
 
@@ -515,12 +515,18 @@ const CMP_ROWS = [ // [label, value of a run, kind]: text rows grey out when eve
   ['Prefill 16K tok/s', 'prefill_16k', 'up'], ['Prefill 64K tok/s', 'prefill_64k', 'up'], ['Prefill 23K tok/s', 'prefill_23k', 'up'],
   ['Decode chat (conv) tok/s', 'dec_chat', 'up'], ['Decode structured tok/s', 'dec_struct', 'up'], ['Decode prose tok/s', 'dec_prose', 'up'], ['Decode, all three tok/s', 'dec_all', 'up'],
   ['Acceptance conv %', 'acc_conv', 'up'], ['Acceptance struct %', 'acc_struct', 'up'], ['Acceptance prose %', 'acc_prose', 'up'],
-  ['Draft length conv', 'dl_conv', 'up'], ['Loaded GiB', 'loaded_gib', 'down'],
+  ['Draft length conv', 'dl_conv', 'up'], ['Draft length struct', 'dl_struct', 'up'], ['Draft length prose', 'dl_prose', 'up'], ['Loaded GiB', 'loaded_gib', 'down'],
 ];
-function toggleCmp(id) {
+function toggleCmp(id, from) { // from: 'cb' (a table checkbox) or 'x' (a Remove button): the focus moves to its new copy after the redraw
+  const at = S.cmp.indexOf(id);
   S.cmp = S.cmp.includes(id) ? S.cmp.filter((x) => x !== id) : [...S.cmp, id].slice(0, CMP_MAX);
   sync(); drawCompare(); drawTable(filtered());
+  if (from === 'cb') cmpFocus('#tbl input[type=checkbox]', id);
+  else if (from === 'x') { const xs = document.querySelectorAll('#cmp button.x'); if (xs.length) xs[Math.min(at, xs.length - 1)].focus(); else cmpFocus('#tbl input[type=checkbox]', id) || cmpFocus('#tbl input[type=checkbox]'); }
   if (S.cmp.length === 2 && S.cmp.includes(id)) $('cmp-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function cmpFocus(sel, id) { // focus the control for run id (or the first one); false when there is none
+  const el = [...document.querySelectorAll(sel)].find((x) => id === undefined || x.dataset.id === id); if (el) el.focus(); return !!el;
 }
 function cmpData() { // the ticked runs (also those the filters hide) and each row's cells
   const runs = S.cmp.map((id) => S.rows.find((r) => r.id === id)).filter(Boolean);
@@ -545,7 +551,7 @@ function drawCompare() {
   runs.forEach((r, i) => { const th = document.createElement('th'); th.style.boxShadow = `inset 0 3px 0 ${gpuColor(r.gpu_label)}`;
     th.innerHTML = `${esc(r.model)} ${esc(r.quant)}<br><span class="note">${esc(r.gpu_label)}${r.date ? ' · ' + esc(r.date) : ''}${i === 0 && runs.length > 1 ? ' · base for %' : ''}</span><br>`;
     const x = document.createElement('button'); x.type = 'button'; x.className = 'btn x'; x.textContent = '✕ Remove'; x.setAttribute('aria-label', `Remove ${r.model} ${r.quant} on ${r.gpu_label} from the comparison`);
-    x.onclick = () => toggleCmp(r.id); th.appendChild(x); hr.appendChild(th); });
+    x.dataset.id = r.id; x.onclick = () => toggleCmp(r.id, 'x'); th.appendChild(x); hr.appendChild(th); });
   const tb = t.createTBody();
   for (const row of rows) {
     const tr = tb.insertRow(); const th = document.createElement('th'); th.scope = 'row'; th.textContent = row.label; tr.appendChild(th);
@@ -566,7 +572,7 @@ function drawCompare() {
     + 'The address bar keeps the selection, so the comparison can be linked.';
   cp.onclick = () => { const md = cmpMd(runs, rows); const done = () => { st.textContent = 'Copied: paste it into an issue or discussion.'; };
     if (navigator.clipboard) navigator.clipboard.writeText(md).then(done, () => { st.textContent = 'Copy failed: select the table and copy it.'; }); else st.textContent = 'Copy failed: select the table and copy it.'; };
-  cl.onclick = () => { S.cmp = []; sync(); drawCompare(); drawTable(filtered()); };
+  cl.onclick = () => { S.cmp = []; sync(); drawCompare(); drawTable(filtered()); cmpFocus('#tbl input[type=checkbox]'); };
   bar.append(cp, cl, st);
 }
 function cmpMd(runs, rows) { // the same table as GitHub Markdown, with a link back to this view
@@ -595,7 +601,7 @@ function drawTable(rows) {
     { const td = tr.insertCell(); td.className = 'cb'; const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = S.cmp.includes(r.id);
       cb.disabled = !cb.checked && S.cmp.length >= CMP_MAX; cb.title = cb.disabled ? `At most ${CMP_MAX} runs side by side` : 'Compare this run';
       cb.setAttribute('aria-label', `Compare ${r.model} ${r.quant} on ${r.gpu_label}${r.date ? ', ' + r.date : ''}`);
-      cb.onclick = (e) => e.stopPropagation(); cb.onchange = () => toggleCmp(r.id); td.appendChild(cb); }
+      cb.dataset.id = r.id; cb.onclick = (e) => e.stopPropagation(); cb.onchange = () => toggleCmp(r.id, 'cb'); td.appendChild(cb); }
     for (const [c, , n] of COLS) { const td = tr.insertCell();
       if (c === 'set') { const ob = document.createElement('button'); ob.type = 'button'; ob.className = 'disc'; ob.dataset.id = r.id; ob.textContent = S.open.has(r.id) ? '▾' : '▸';
         ob.setAttribute('aria-expanded', String(S.open.has(r.id))); ob.setAttribute('aria-label', `Details of ${r.model} ${r.quant} on ${r.gpu_label}${r.date ? ', ' + r.date : ''}`);

@@ -59,7 +59,7 @@
     const m = String(s || '').match(/\b(RTX\s?A\d{4}|RTX\s?\d{4}(?:\s?Ti)?|A100|A30|A40|A10G?|A16|A2)\b/i);
     if (!m) return '';
     let g = m[1].toUpperCase().replace(/\s+/g, ' ').replace(/^RTX(?=[A\d])/, 'RTX ').replace(/(\d)TI$/, '$1 Ti').replace(/ TI$/, ' Ti');
-    if (/^A\d/.test(g)) g = (g === 'A100' || g === 'A30' || g.length <= 3 ? '' : 'RTX ') + g;
+    if (/^A\d{4}$/.test(g)) g = 'RTX ' + g; // A2000, A4000, A6000 are RTX cards; A10G, A100, A30, A40, A16, A2 keep their names
     return g;
   }
 
@@ -101,6 +101,18 @@
     if (/\bmtp\b/i.test(t)) return 'MTP';
     if (/n-?gram/i.test(t)) return 'n-gram';
     return '';
+  }
+
+  // A Setup cell's engine arguments: code spans as they are, and from the text between them only the --flags (with a value
+  // when one follows), so "--kv `int8` --spec `8`" gives "--kv int8 --spec 8" and "`--kv int8`, auto cache" gives "--kv int8".
+  function flagArgs(s) {
+    if (!/`/.test(String(s || ''))) return plain(s); // no code spans: the cell as written
+    const out = [];
+    String(s || '').split(/(`[^`]*`)/).forEach((part) => {
+      if (/^`.*`$/.test(part)) { const c = part.slice(1, -1).trim(); if (c) out.push(c); return; }
+      (plain(part).match(/--[a-z][\w-]*(?:[ =](?!-)[^\s,;]+)?/g) || []).forEach((f) => out.push(f));
+    });
+    return out.join(' ').replace(/\s+/g, ' ').trim() || plain(s);
   }
 
   function splitRow(line) {
@@ -156,7 +168,7 @@
             else if (f === 'contributor') r.contributor = plain(v);
             else if (f === 'gpu_cell') { r.gpu = normGpu(v) || r.gpu; const p = plain(v).match(/(\d{3})\s?W/); if (p) r.power_w = +p[1]; }
             else if (f === 'driver_cell') r.driver = plain(v).split('/')[0].trim() || r.driver;
-            else if (f === 'flags') { r.flags = plain(v); const code = v.match(/`[^`]+`/g); r.flag_args = code ? code.map((x) => x.slice(1, -1)).join(' ') : r.flags; }
+            else if (f === 'flags') { r.flags = plain(v); r.flag_args = flagArgs(v); }
             else if (f === 'vision' || f === 'mem') r[f] = plain(v);
             else r[f] = num(v);
             if (h) r.extra[h] = plain(v);
@@ -170,7 +182,8 @@
           r.gpu_label = r.gpu ? (r.gpus > 1 ? '2× ' : '') + r.gpu : 'GPU not stated';
           r.key = [r.model, r.quant].filter(Boolean).join(' · ');
           if (!(r.model || r.quant)) continue;
-          const base = (source || 'md') + '#r' + hash([ctx.anchor, r.engine, r.commit, r.model, r.quant, r.note, r.flags, r.gpu_label, r.contributor].map((x) => plain(x).toLowerCase()).join('|'));
+          // the whole row as written plus the section's set-up: any change to the run gives a new id, and only identical rows share one
+          const base = (source || 'md') + '#r' + hash([ctx.anchor, ctx.version, ctx.gpu, ctx.gpus, ctx.power_w, ctx.driver, ctx.os, ctx.cpu, ctx.ram_gib, ctx.vram_gb, ctx.command, cells.join('|')].map((x) => plain(x).toLowerCase()).join('|'));
           const k = (seen.get(base) || 0) + 1; seen.set(base, k);
           r.id = k > 1 ? base + '-' + k : base;
           rows.push(r);
