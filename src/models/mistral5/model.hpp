@@ -32,6 +32,8 @@ constexpr float kVheadDepth = 7.0f;
 static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
+/// The format of the MTP block's key/value rows, whatever --kv says.
+constexpr KvFmt kMtpKvFmt = KvFmt::Fp8;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
