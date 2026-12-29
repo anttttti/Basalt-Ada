@@ -83,7 +83,7 @@ struct BlockWeights {
     Mx8 up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
-/// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
+/// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with FP8 caches (kMtpKvFmt), the
 /// routed and shared experts, and its final norm before the model's head.
 struct MtpWeights {
     const float *enorm = nullptr, *hnorm = nullptr, *norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
