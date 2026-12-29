@@ -51,11 +51,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
             } catch (const std::exception& e) {
                 drain_split_prompt_error(e.what());
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
