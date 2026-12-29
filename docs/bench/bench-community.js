@@ -5,8 +5,10 @@
 (function (root) {
   'use strict';
 
+  // bench-md.js normalises GPU names; in Node it is required, in the browser it is loaded first
+  const BenchMd = root.BenchMd || (typeof require === 'function' ? require('./bench-md.js') : null);
   const gpuName = (s) => {
-    const n = root.BenchMd ? root.BenchMd.normGpu(s) : '';
+    const n = BenchMd ? BenchMd.normGpu(s) : '';
     return n || String(s || '').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '').trim() || 'GPU not stated';
   };
 

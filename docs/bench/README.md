@@ -15,9 +15,16 @@ What the page does:
 - Measures: decode (chat / structured / prose / all three), prefill 16K / 64K (and 23K for legacy rows),
   draft acceptance, loaded size (legacy rows).
 - Charts: the range of each model and quant across all runs (dots coloured by GPU), and the best run per GPU.
-- Click a row: for a community run its GPUs (VRAM, power limit, PCIe, host-to-card speed, clocks), CPU, RAM,
+- Click a row (or its ▸ button, which also opens with Tab and Enter): for a community run its GPUs (VRAM, power limit, PCIe, host-to-card speed, clocks), CPU, RAM,
   OS, version and commit, engine arguments, acceptance and draft length, notes and a link to the run file;
   for a legacy row its section's hardware, command, flags and every column of the source table.
+- Compare runs: tick **Compare** on up to 8 rows and they stand side by side above the table, one column per run:
+  hardware, model and quant, engine and version, drafter, engine arguments or flags, and every result. The best result
+  of each row is bold, each later run shows its difference in % against the first column, and settings that are the
+  same for every run are grey. The address bar keeps the selection (`?cmp=`), so a comparison can be linked: a legacy
+  row's id comes from the whole row as written plus its section's set-up (version, hardware, command), so a link survives rows
+  added above it, a row that is later changed drops out of the link instead of turning into another run, and only identical
+  rows share an id (with a counter). A link that names a run twice shows it once. **Copy as Markdown table** gives the same table for an issue or a discussion.
 - Repeat a run: every row's details have **⤓ Download set-up** and **Copy set-up**. Both give a Markdown how-to with a
   YAML block at the top (hardware, model and quant, engine version and commit, engine arguments or command, and the
   results), so a user or a coding agent can repeat the run on their own card and compare. For a community run it

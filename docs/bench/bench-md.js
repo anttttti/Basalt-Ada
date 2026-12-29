@@ -10,6 +10,8 @@
     [/^model\s*\/\s*pack$|^model$|^pack$/, 'model_cell'],
     [/^quant/, 'quant'],
     [/^engine/, 'engine_cell'],
+    [/^drafter/, 'drafter_cell'],
+    [/^agg decode|^decode all/, 'dec_all'],
     [/^loaded/, 'loaded'],
     [/^16k prefill|^prefill 16k/, 'prefill_16k'],
     [/^64k prefill|^prefill 64k/, 'prefill_64k'],
@@ -35,6 +37,9 @@
 
   const clean = (s) => String(s || '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
   const plain = (s) => clean(s).replace(/`/g, '').replace(/\*/g, '');
+  // A row's id comes from what the row says, not where it stands, so a linked comparison (?cmp=) keeps pointing at
+  // the same runs when rows or sections are added above it. FNV-1a, 32 bit, base 36: short and never holds a comma.
+  const hash = (s) => { let h = 0x811c9dc5; for (const ch of String(s)) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(36); };
 
   // "2,916 t/s" -> 2916; "~3,500–3,600 t/s" -> 3550; "—" -> null
   function num(s) {
@@ -54,7 +59,7 @@
     const m = String(s || '').match(/\b(RTX\s?A\d{4}|RTX\s?\d{4}(?:\s?Ti)?|A100|A30|A40|A10G?|A16|A2)\b/i);
     if (!m) return '';
     let g = m[1].toUpperCase().replace(/\s+/g, ' ').replace(/^RTX(?=[A\d])/, 'RTX ').replace(/(\d)TI$/, '$1 Ti').replace(/ TI$/, ' Ti');
-    if (/^A\d/.test(g)) g = (g === 'A100' || g === 'A30' || g.length <= 3 ? '' : 'RTX ') + g;
+    if (/^A\d{4}$/.test(g)) g = 'RTX ' + g; // A2000, A4000, A6000 are RTX cards; A10G, A100, A30, A40, A16, A2 keep their names
     return g;
   }
 
@@ -72,7 +77,8 @@
     const qt = all.match(/\b(NVFP4|MXFP4|IQ\d_\w+|UD-\w+|Q\d_K(?:_[SMLX]+)?|Q\d_0)\b/); c.quant_hint = qt ? qt[1] : '';
     const cpu = all.match(/\b(i[3579]-\d{4,5}\w*|Ryzen \d+ \d{4}\w*|Threadripper \w+|EPYC \w+|Xeon [\w-]+)/i); c.cpu = cpu ? cpu[1] : '';
     const ram = all.match(/(\d+)\s?GiB(?: DDR\d)? RAM|(\d+)\s?GiB DDR\d/i); c.ram_gib = ram ? +(ram[1] || ram[2]) : null;
-    const cmd = text.match(/```(?:sh|bash)?\n([^`]*basalt[^`]*)```/) || text.match(/`(basalt-bench[^`]*)`/);
+    const own = text.split('\n').filter((l) => !/legacy manual snapshot|prior to standardized/i.test(l)).join('\n'); // the banner names the later preset, not this section's command
+    const cmd = own.match(/```(?:sh|bash)?\n([^`]*basalt[^`]*)```/) || own.match(/`(basalt-bench[^`]*)`/);
     c.command = cmd ? cmd[1].trim() : '';
     c.heading_model = clean(title.split(/[(—–]/)[0]).replace(/^`|`$/g, '');
     c.notes = clean(text.replace(/```[\s\S]*?```/g, '').replace(/^>.*$/gm, ''));
@@ -97,6 +103,18 @@
     return '';
   }
 
+  // A Setup cell's engine arguments: code spans as they are, and from the text between them only the --flags (with a value
+  // when one follows), so "--kv `int8` --spec `8`" gives "--kv int8 --spec 8" and "`--kv int8`, auto cache" gives "--kv int8".
+  function flagArgs(s) {
+    if (!/`/.test(String(s || ''))) return plain(s); // no code spans: the cell as written
+    const out = [];
+    String(s || '').split(/(`[^`]*`)/).forEach((part) => {
+      if (/^`.*`$/.test(part)) { const c = part.slice(1, -1).trim(); if (c) out.push(c); return; }
+      (plain(part).match(/--[a-z][\w-]*(?:[ =](?!-)[^\s,;]+)?/g) || []).forEach((f) => out.push(f));
+    });
+    return out.join(' ').replace(/\s+/g, ' ').trim() || plain(s);
+  }
+
   function splitRow(line) {
     // split on | that is not inside backticks
     const out = []; let cur = '', tick = false;
@@ -109,7 +127,7 @@
   function parse(md, source) {
     const rows = [], sections = [];
     const parts = String(md).replace(/\r\n/g, '\n').split(/^## /m).slice(1);
-    let n = 0;
+    const seen = new Map(); // content key -> rows with it so far: only exact duplicates get a counter
     for (const part of parts) {
       const nl = part.indexOf('\n'); const title = clean(part.slice(0, nl < 0 ? undefined : nl).replace(/`/g, '`'));
       const body = nl < 0 ? '' : part.slice(nl + 1);
@@ -127,7 +145,7 @@
         const fields = head.map((h) => { const k = COLS.find(([re]) => re.test(h)); return k ? k[1] : null; });
         while (i < lines.length && /^\s*\|/.test(lines[i])) {
           const cells = splitRow(lines[i]); i++;
-          const r = { id: (source || 'md') + '#' + (++n), section: ctx.title, anchor: ctx.anchor, source: ctx.source, version: ctx.version, gpu: ctx.gpu,
+          const r = { id: '', section: ctx.title, anchor: ctx.anchor, source: ctx.source, version: ctx.version, gpu: ctx.gpu,
             gpus: ctx.gpus, power_w: ctx.power_w, driver: ctx.driver, os: ctx.os, cpu: ctx.cpu, ram_gib: ctx.ram_gib, command: ctx.command,
             engine: 'Basalt-Ampere', model: ctx.heading_model, quant: '', note: '', flags: '', contributor: '', extra: {} };
           cells.forEach((v, j) => {
@@ -135,7 +153,13 @@
             if (!f) { if (plain(v)) r.extra[h] = plain(v); return; }
             if (f === 'model_cell') Object.assign(r, modelCell(v));
             else if (f === 'quant') r.quant = plain(v);
-            else if (f === 'engine_cell') { r.engine = /basalt/i.test(v) ? 'Basalt-Ampere' : plain(v).replace(/\s*\(.*\)$/, ''); r.note = plain((v.match(/\(([^)]*)\)/) || [])[1] || r.note); }
+            else if (f === 'engine_cell') { // "**Basalt-Ampere `5eb1fca75b` — `NVFP4`** *(note)*": engine (and commit) left of the dash, the pack right of it
+              const head = plain(v.replace(/\*\(.*\)\*/, '')), [eng, pack] = head.split(/\s+[—–]\s+/);
+              r.engine = /basalt/i.test(eng) ? 'Basalt-Ampere' : eng.replace(/\s*\(.*\)$/, '').trim();
+              const cm = /basalt/i.test(eng) && eng.match(/\b([0-9a-f]{7,12})\b/); if (cm) r.commit = cm[1];
+              if (pack) r.quant = pack.trim();
+              r.note = plain((v.match(/\*\((.*)\)\*/) || v.match(/\(([^)]*)\)/) || [])[1] || r.note); }
+            else if (f === 'drafter_cell') r.drafter = drafterOf(v) || r.drafter;
             else if (f === 'loaded') { r.loaded_gib = num(v); r.loaded_text = plain(v); }
             else if (f === 'prefill_1k_23k') { const t = plain(v).split('/'); r.prefill_1k = num(t[0]); r.prefill_23k = num(t[1]); }
             else if (f === 'prefill_any') { r.prefill_other = num(v); r.prefill_other_text = plain(v); const k = plain(v).match(/\((\d+)K\)/i); if (k && +k[1] === 16) r.prefill_16k = r.prefill_other; }
@@ -144,17 +168,25 @@
             else if (f === 'contributor') r.contributor = plain(v);
             else if (f === 'gpu_cell') { r.gpu = normGpu(v) || r.gpu; const p = plain(v).match(/(\d{3})\s?W/); if (p) r.power_w = +p[1]; }
             else if (f === 'driver_cell') r.driver = plain(v).split('/')[0].trim() || r.driver;
-            else if (f === 'flags' || f === 'vision' || f === 'mem') r[f] = plain(v);
+            else if (f === 'flags') { r.flags = plain(v); r.flag_args = flagArgs(v); }
+            else if (f === 'vision' || f === 'mem') r[f] = plain(v);
             else r[f] = num(v);
             if (h) r.extra[h] = plain(v);
           });
           if (!r.quant && ctx.quant_hint) r.quant = ctx.quant_hint;
-          if (!r.drafter) r.drafter = drafterOf(r.note + ' ' + r.flags + ' ' + (r.engine !== 'Basalt-Ampere' ? r.note : ''));
+          if (!r.drafter) r.drafter = drafterOf(r.note + ' ' + r.flags);
+          if (r.engine !== 'Basalt-Ampere') r.command = ''; // the section's basalt-bench command is not another engine's
+          const nf = (r.note.match(/--[a-z][\w-]*(?:[ =][^\s,;-][^\s,;]*)?/g) || []); r.note_args = r.engine === 'Basalt-Ampere' ? nf.join(' ') : ''; // flags written in the model note
           r.dec_chat = r.dec_conv ?? r.dec_avg ?? r.dec_warm ?? null;
           r.vram_gb = ctx.vram_gb;
           r.gpu_label = r.gpu ? (r.gpus > 1 ? '2× ' : '') + r.gpu : 'GPU not stated';
           r.key = [r.model, r.quant].filter(Boolean).join(' · ');
-          if (r.model || r.quant) rows.push(r);
+          if (!(r.model || r.quant)) continue;
+          // the whole row as written plus the section's set-up: any change to the run gives a new id, and only identical rows share one
+          const base = (source || 'md') + '#r' + hash([ctx.anchor, ctx.version, ctx.gpu, ctx.gpus, ctx.power_w, ctx.driver, ctx.os, ctx.cpu, ctx.ram_gib, ctx.vram_gb, ctx.command, cells.join('|')].map((x) => plain(x).toLowerCase()).join('|'));
+          const k = (seen.get(base) || 0) + 1; seen.set(base, k);
+          r.id = k > 1 ? base + '-' + k : base;
+          rows.push(r);
         }
       }
     }
