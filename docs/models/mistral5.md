@@ -34,6 +34,13 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+A DFlash 2 block drafter ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2))
+joins the pack as its `dflash2` section, 0.51 GiB ([model file](../model-file/mistral5.md#dflash-2-drafter)):
+
+```sh
+python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -55,7 +62,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own, the same head; it chains up to three drafts. A pack with a `dflash2` section drafts with that DFlash 2
+  block drafter instead on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft head,
+  the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
+  (10 MiB). Tensor mode keeps the MTP block.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -101,7 +111,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
   A card that starts without room for two layers' staging reads up to 1,024 rows as windows then: a sweep over the experts costs more.
-- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
+- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens or more verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
@@ -295,15 +305,18 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. For a table with several changing fields, three completed
-  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
-  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window.
+  and not loaded. A request that runs alone can use a longer window for greedy lookup when the KV pages are already mapped.
+  On one card or beside a peer it can propose up to 31 tokens (15 with several slots) from a matching suffix or a repeating
+  sequence in the reply, including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`,
+  a greedy request without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies
+  keep the one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
+  the previous three identify a unique next numeric token, and three completed rows can identify a table's input
+  columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
+  row). The DFlash 2 drafter's session on one card follows the prompt the same way. The model verifies every token and
+  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  Where the pack's DFlash 2 drafter runs the default is 16, its whole block, and `--gpu-plan` and the start's
+  `block drafter` line count its memory.
 - `--kv fp8|int8|k8v4|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

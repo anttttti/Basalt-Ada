@@ -1,9 +1,11 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -80,7 +82,7 @@ public:
     // NVFP4 values (k8v4) or NVFP4 keys and values
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"k8v4", true}, {"nvfp4", true}}; }
     bool kv_resident_host() const override { return true; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --prompt-tight-staging: see
+    // --draft-vocab: the draft head's tokens; --diag-tensor-link: the tensor pair's link; --prompt-tight-staging: see
     // PromptPath::begin
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id == model::Flag::draft_vocab) {
@@ -111,14 +113,25 @@ public:
             basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
             return 2;
         }
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        // the MTP block drafts its depth of tokens after the anchor, the block drafter its whole block, unless --spec caps it
+        if (!o.spec_given) o.spec = block_drafter(o) ? kRows : 4;
         if (prompt_tight_staging())
             o.lossy.push_back({"--prompt-tight-staging", "--prompt-tight-staging reads long prompts in chunks where the default uses decode windows"});
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", "", ""}; }
+
+private:
+    // whether a start with these flags runs the pack's block drafter once --spec is at least 2 (dflash_runs; the cards are
+    // not chosen yet, and several take a --gpu-mode)
+    static bool block_drafter(const program::CommonOptions& o) {
+        core::ModelFile file;
+        std::string err;
+        program::GpuMode mode = program::GpuMode::One;
+        return program::parse_gpu_mode(o.gpu_mode, mode, err) && (mode == program::GpuMode::One || mode == program::GpuMode::Peer) &&
+               !o.model.empty() && file.open(o.model, err, true) && !file.range("dflash2").empty();
+    }
 };
 
 }  // namespace
