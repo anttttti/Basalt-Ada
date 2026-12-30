@@ -153,7 +153,7 @@ class TestCheckpointChecks(unittest.TestCase):
             self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
 
 
-# a pack made before the tower was quantized: the converter's Plan pinned to the legacy BF16 matrices
+# a pack whose tower is stored Q8_0: the converter's Plan pinned to Q8_0 matrices
 LEGACY_SCRIPT = """
 import pathlib, sys, types
 here = pathlib.Path(%r)

@@ -47,7 +47,7 @@ struct Picture {
     ImagePlan plan;
 };
 
-/// --vision: the encoder's weights staged BF16 in page-locked RAM once (Ada packs up to v0.11 hold the matrices Q8_0); an encode streams them through the card a layer at
+/// --vision: the encoder's weights staged BF16 in page-locked RAM once (Q8_0 matrices are decoded to BF16 while staging); an encode streams them through the card a layer at
 /// a time and takes its work buffers for the picture, then gives them back.
 class ImageEncoder {
 public:

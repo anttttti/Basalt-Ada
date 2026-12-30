@@ -12,8 +12,7 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
                         - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
-                          vision tower: BF16 as stored (Ada packs up to v0.11 hold the tower's matrices Q8_0; the loader
-                          reads both)
+                          vision tower: BF16 as stored (the loader also reads the tower's matrices stored Q8_0)
                         - norms, convolutions, decays, residual logits, router biases: F32
   tokenizer/*, meta   from params.json and tekken.json (tiktoken ranks as byte-level BPE merges)
 
@@ -338,7 +337,7 @@ class Plan:
         ps = int(ve["patch_size"])
         self.bf16("v.patch_embd", "vision_encoder.patch_conv.weight", [W, 3, ps, ps])
         self.f32("v.ln_pre", "vision_encoder.ln_pre.weight", [W])
-        # Ada packs up to v0.11 hold the matrices Q8_0: --verify follows the pack's type
+        # a pack may hold the matrices Q8_0: --verify follows the pack's type
         mat = self.q8_0_cat if self.vision_type == "Q8_0" else self.bf16_cat
         for l in range(int(ve["num_hidden_layers"])):
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
