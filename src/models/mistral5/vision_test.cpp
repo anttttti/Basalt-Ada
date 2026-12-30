@@ -153,6 +153,34 @@ int main() {
             std::memcpy(&u, &want, 4);
             wrong += got != (uint16_t) (u >> 16) || (u & 0xffffu);
         }
+    // Halfway between adjacent BF16 values, round toward the even mantissa on either side of zero.
+    for (const uint16_t h : {0x3c04, 0x3c0c}) {
+        uint8_t block[64] = {};
+        std::memcpy(block + 30, &h, 2);
+        block[32] = 1;
+        block[33] = 0xff;
+        q8_0_tail_to_bf16(block, 32);
+        uint16_t pair[2];
+        std::memcpy(pair, block, sizeof pair);
+        const uint16_t even = h == 0x3c04 ? 0x3f80 : 0x3f82;
+        wrong += pair[0] != even || pair[1] != (even | 0x8000);
+    }
+    // A single packed block must be consumed before the output overwrite.
+    {
+        uint8_t block[64] = {};
+        const uint16_t scale = 0x3c00;
+        std::memcpy(block + 30, &scale, 2);
+        for (int i = 0; i < 32; ++i) block[32 + i] = static_cast<uint8_t>(i + 1);
+        q8_0_tail_to_bf16(block, 32);
+        for (int i = 0; i < 32; ++i) {
+            uint16_t got;
+            std::memcpy(&got, block + i * 2, 2);
+            const float want = static_cast<float>(i + 1);
+            uint32_t u;
+            std::memcpy(&u, &want, 4);
+            wrong += got != (uint16_t) (u >> 16) || (u & 0xffffu);
+        }
+    }
     std::printf("%s Q8_0 matrix to BF16 in place: %d wrong\n", wrong ? "FAIL" : "ok", wrong);
     fail += wrong != 0;
     return fail ? 1 : 0;

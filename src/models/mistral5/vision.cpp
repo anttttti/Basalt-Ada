@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -76,6 +77,7 @@ bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
 }  // namespace
 
 void q8_0_tail_to_bf16(uint8_t* out, uint64_t n) {
+    assert(n % 32 == 0);
     const uint64_t blocks = n / 32;
     const uint8_t* src = out + n * 2 - blocks * 34;
     for (uint64_t b = 0; b < blocks; ++b) {

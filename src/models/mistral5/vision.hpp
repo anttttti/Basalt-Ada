@@ -38,7 +38,8 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
-/// `n` values stored Q8_0 at the end of `out` (n / 32 blocks of 34 bytes), decoded in place to `n` BF16 values.
+/// `n` values, a multiple of 32, stored Q8_0 at the end of `out` (n / 32 blocks of 34 bytes), decoded in place to `n` BF16
+/// values.
 void q8_0_tail_to_bf16(uint8_t* out, uint64_t n);
 
 /// A decoded picture and its cells, prepared before the borrow sizes the encoder's device region.
