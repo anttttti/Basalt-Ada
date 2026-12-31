@@ -481,7 +481,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
-    // the grid formats' own pair of kernels, which are not dependents: sm_90+ keeps the chain below
+    // the grid formats' own pair of kernels: plain launches, so only where the chain of dependents is not available
     const bool iq_rows = ACT == Act::Relu2 && !sm90 && !v1 && !g_old_kernels && iq_rows_usable(L);
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so padded small plans with few entries still fall back.

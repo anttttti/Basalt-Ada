@@ -4,7 +4,7 @@
 // The arithmetic is row_dot_multi's (gu2's form of it) and relu2_q8_1_entries_kernel's in the same order, so the bits are those of
 // native_gu_multi_kernel, relu2_q8_1_entries_kernel and native_down_multi_kernel. What changes is where the operands come from: a row is a
 // few calls a lane, too few to hide the waits for the plan, the weights and the grid, so a tile's bytes are fetched together into shared
-// memory beside the grid and read there. For the cards before sm_90: the others have no code here, they keep the older kernels.
+// memory beside the grid and read there.
 #pragma once
 
 #include "gu2.cuh"
@@ -182,29 +182,28 @@ __device__ __forceinline__ void iq_stage_rows(uint32_t* s, const uint8_t* rows, 
     mxfp4_cp_async_commit();
 }
 
-// Up rows [32 blockIdx.x, + 32) of group blockIdx.y (striding by the grid): a warp's four rows for NC entries, then warp c squares and
-// packs entry c's 32 values, one q8_1 block.
+// Up rows [32 bx, + 32) of the groups by, by + ny, ... on 256 threads: a warp's four rows for NC entries, then warp c squares and packs
+// entry c's 32 values, one q8_1 block.
 template<int T>
-__global__ void __launch_bounds__(256, 4)
-native_gu_relu2_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                          const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                          const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void iq_up_relu2_stage(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                  const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                                  block_q8_1* __restrict__ hq, int bx, int by, int ny, int tid) {
     using F = gu2::Fmt2<T>;
     constexpr int kRow = 3 * kIqSuper<T>, kTile = 32 * kRow;
     static_assert(kTile % 16 == 0);
     const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
+    if (by >= ng) return;
     __shared__ alignas(16) uint32_t stage[kTile / 4 + 4];   // an unaligned read of the last word loads the next too
     __shared__ alignas(16) uint32_t grid[F::kGridWords];
     __shared__ float tile[kIqEnt * 32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, j = lane & 7;
+    const int warp = tid >> 5, lane = tid & 31, j = lane & 7;
     const uint32_t row = (uint32_t) (warp * 4 + (lane >> 3)) * kRow;
     iq_stage_grid<T>(grid, tid);
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    for (int g = by; g < ng; g += ny) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (g != blockIdx.y) __syncthreads();
-        iq_stage_rows(stage, (const uint8_t*) grp_ptr[g] + L.up_off + (size_t) blockIdx.x * kTile, kTile, tid);
+        if (g != by) __syncthreads();
+        iq_stage_rows(stage, (const uint8_t*) grp_ptr[g] + L.up_off + (size_t) bx * kTile, kTile, tid);
         mxfp4_cp_async_wait<0>();
         __syncthreads();
         for (int e = e0; e < e1; e += kIqEnt) {
@@ -247,36 +246,34 @@ native_gu_relu2_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const 
                 }
                 const float q = q8_1_finite(amax / 127.0f);
                 const IqActs y(hq, e + warp, L.n_ff);
-                y.codes[32 * blockIdx.x + lane] = q8_1_quant(v, q, amax);
-                if (lane == 0) y.ds[blockIdx.x] = q8_1_ds(q, sum);
+                y.codes[32 * bx + lane] = q8_1_quant(v, q, amax);
+                if (lane == 0) y.ds[bx] = q8_1_ds(q, sum);
             }
         }
     }
-#endif
 }
 
-// Down rows [8 blockIdx.x, + 8), a row a warp in four passes.
+// Down rows [8 bx, + 8) of the groups by, by + ny, ... on 256 threads, a row a warp in four passes.
 template<int T>
-__global__ void __launch_bounds__(256, 4)
-native_down_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                      const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void iq_down_stage(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                              const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                                              const block_q8_1* __restrict__ hq, const NativeExpertLayout& L,
+                                              float* __restrict__ out, int bx, int by, int ny, int tid) {
     using F = gu2::Fmt2<T>;
     constexpr int kRow = 16 * kIqSuper<T>, kTile = 8 * kRow;
     static_assert(kTile % 16 == 0);
     const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
+    if (by >= ng) return;
     __shared__ alignas(16) uint32_t stage[kTile / 4 + 4];   // an unaligned read of the last word loads the next too
     __shared__ alignas(16) uint32_t grid[F::kGridWords];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int r = blockIdx.x * 8 + warp;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int r = bx * 8 + warp;
     const uint32_t row = (uint32_t) warp * kRow + (uint32_t) (lane >> 3) * kIqSuper<T>;
     iq_stage_grid<T>(grid, tid);
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+    for (int g = by; g < ng; g += ny) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (g != blockIdx.y) __syncthreads();
-        iq_stage_rows(stage, (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) blockIdx.x * kTile, kTile, tid);
+        if (g != by) __syncthreads();
+        iq_stage_rows(stage, (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) bx * kTile, kTile, tid);
         mxfp4_cp_async_wait<0>();
         __syncthreads();
         for (int e = e0; e < e1; e += kIqEnt) {
@@ -308,6 +305,25 @@ native_down_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
             else rows.template operator()<kIqEnt>();
         }
     }
+}
+
+template<int T>
+__global__ void __launch_bounds__(256, 4)
+native_gu_relu2_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                          const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                          const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    iq_up_relu2_stage<T>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, blockIdx.x, blockIdx.y, gridDim.y, threadIdx.x);
+#endif
+}
+
+template<int T>
+__global__ void __launch_bounds__(256, 4)
+native_down_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                      const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    iq_down_stage<T>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, blockIdx.x, blockIdx.y, gridDim.y, threadIdx.x);
 #endif
 }
 

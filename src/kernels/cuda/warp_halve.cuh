@@ -8,7 +8,7 @@ namespace {
 
 // The lanes Off apart swap halves of their 2 N values and add what comes back, then the same for N / 2 at Off / 2, down to v[0]; the
 // distances left over sum v[0] alone. The pairs are those of a warp_sum of each value, so the bits are too, for about one shuffle a value
-// instead of five. N is a template argument and not an unrolled loop's variable, which leaves v in local memory before sm_100.
+// instead of five. N is a template argument so that every index into v is a constant and v stays in registers.
 template<int N, int Off>
 __device__ __forceinline__ void warp_halve(float* v, int lane) {
     if constexpr (N > 0) {
