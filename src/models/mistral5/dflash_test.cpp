@@ -51,6 +51,9 @@ constexpr double kCellTol = 2e-2;
 // behind them: up to 2e-2 and 1.2e-2 as measured, where a window a row wider, a row that misses itself or a convolution
 // without its second tap moves the keys by 0.2 or more and the chances by 0.25 or more.
 constexpr double kKeyTol = 5e-2, kConfTol = 5e-2;
+// Two head rows whose logits are this close can change places by those roundings: at the cut after a row's last candidate
+// the card may score the first token left out in its place, which moves every share of the row.
+constexpr double kTieTol = 2e-2;
 
 int g_pass = 0, g_fail = 0;
 
@@ -328,6 +331,7 @@ Rows q8_1(Rows x) {
 struct Drafts {
     std::vector<int32_t> ids;
     Rows conf;
+    Rows tied;   ///< conf with the first token left out as the last candidate where the two are within kTieTol, else conf
     Rows keys;   ///< the block's keys in the last layer, [rows][n_kv hd]: the layers before it, whole
 };
 
@@ -345,9 +349,9 @@ void ref_walk(const Net& n, const Rows& logits, const Rows& sel, int32_t anchor,
         double z = 0;
         for (int r = 0; r < R; ++r) z += std::exp((double) row[r] - mx);
         const double lse = mx + std::log(z);
-        std::vector<double> score;
+        std::vector<double> score;   // the candidates', then the first token left out's
         std::vector<int32_t> tok;
-        for (int j = 0; j < d.top_k; ++j) {
+        for (int j = 0; j <= d.top_k; ++j) {
             const int32_t cand = n.map.empty() ? order[(size_t) j] : n.map[(size_t) order[(size_t) j]];
             double dot = 0;
             for (int r = 0; r < d.rank; ++r)
@@ -355,11 +359,18 @@ void ref_walk(const Net& n, const Rows& logits, const Rows& sel, int32_t anchor,
             score.push_back(row[order[(size_t) j]] - lse + dot);
             tok.push_back(cand);
         }
+        const double next = score.back();
+        score.pop_back();
         const size_t best = (size_t) (std::max_element(score.begin(), score.end()) - score.begin());
-        double share = 0;
-        for (double sc : score) share += std::exp(sc - score[best]);
+        const auto share = [&] {
+            double sum = 0;
+            for (double sc : score) sum += std::exp(sc - score[best]);
+            return (float) (1.0 / sum);
+        };
         out.ids.push_back(prev = tok[best]);
-        out.conf.push_back((float) (1.0 / share));
+        out.conf.push_back(share());
+        if (best + 1 < score.size() && row[order[(size_t) d.top_k - 1]] - row[order[(size_t) d.top_k]] < kTieTol) score.back() = next;
+        out.tied.push_back(share());
     }
 }
 
@@ -444,7 +455,10 @@ Rows ring(const Rig& r, const uint16_t* cells) {
 
 double max_diff(const float* a, const float* b, size_t n) {
     double m = 0;
-    for (size_t i = 0; i < n; ++i) m = std::max(m, (double) std::fabs(a[i] - b[i]));
+    for (size_t i = 0; i < n; ++i) {
+        const double x = std::fabs(a[i] - b[i]);
+        m = std::max(m, std::isnan(x) ? INFINITY : x);   // max alone drops a NaN
+    }
     return m;
 }
 
@@ -492,7 +506,9 @@ void expect_block(const char* what, Rig& r, const DflashState& st, const Got& go
     for (size_t t = 0; t < ref.keys.size() / kd; ++t)
         dk = std::max(dk, max_diff(&k[(size_t) ((pos + (int64_t) t) % r.cells()) * kd], &ref.keys[t * kd], kd));
     const bool n_ok = got.ids.size() == ref.ids.size();
-    const double dc = n_ok ? max_diff(got.conf.data(), ref.conf.data(), ref.conf.size()) : 1.0;
+    double dc = n_ok ? 0.0 : 1.0;
+    for (size_t i = 0; n_ok && i < ref.conf.size(); ++i)
+        dc = std::max(dc, std::min(max_diff(&got.conf[i], &ref.conf[i], 1), max_diff(&got.conf[i], &ref.tied[i], 1)));
     expect(n_ok && got.ids == ref.ids && dc < kConfTol && dk < kKeyTol,
            "%s: %zu drafts, ids %s, chances within %.2e (allowed %.0e), the last layer's keys within %.2e (allowed %.0e)", what,
            got.ids.size(), got.ids == ref.ids ? "the reference's" : "DIFFER", dc, kConfTol, dk, kKeyTol);
