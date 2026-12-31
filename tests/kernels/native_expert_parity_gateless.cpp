@@ -12,9 +12,9 @@
 namespace native_expert_parity_test {
 
 // Many groups of a grid-format expert pair through the tiled kernels and through the older ones: the same bits for groups of one to six
-// entries, for more groups than the launch has group rows, and with the grid padded far past them.
+// entries, for more groups than the launch has group rows, with the grid padded far past them, and for fewer groups than group rows.
 static int grid_groups(cudaStream_t s, const basalt::kernels::NativeExpertLayout& L, const std::vector<uint8_t>& blob, const void* xq) {
-    constexpr int kGroups = 37, kCap = 90, kEnt = 160;
+    constexpr int kGroups = 37, kFew = 3, kCap = 90, kEnt = 160;
     // a second expert: the first one's up rows and down rows, each in reverse order
     std::vector<uint8_t> other(blob.size());
     for (int64_t r = 0; r < L.n_ff; ++r)
@@ -46,6 +46,7 @@ static int grid_groups(cudaStream_t s, const basalt::kernels::NativeExpertLayout
     const auto* dptr = (const unsigned long long*) device(ptr.size() * 8, ptr.data());
     const auto* dstart = (const int32_t*) device(start.size() * 4, start.data());
     const auto* dcount = (const int32_t*) device(4, &kGroups);
+    const auto* dcount_few = (const int32_t*) device(4, &kFew);
     const auto* ddst = (const int32_t*) device(dst.size() * 4, dst.data());
     const auto* dtok = (const int32_t*) device(tok.size() * 4, tok.data());
     void* scratch = device(basalt::kernels::native_expert_scratch_bytes(L, kEnt), nullptr);
@@ -53,11 +54,15 @@ static int grid_groups(cudaStream_t s, const basalt::kernels::NativeExpertLayout
     std::vector<float> want((size_t) n * L.n_embd), got(want.size());
     double us[2] = {};
     int failures = 0;
-    for (const int64_t rows : {(int64_t) kGroups, (int64_t) kCap}) {
+    for (const auto& [groups, rows] : {std::pair{kGroups, kGroups}, std::pair{kGroups, kCap}, std::pair{kFew, kCap}}) {
+        const int live = start[groups];
         for (const bool old : {true, false}) {
             basalt::kernels::iq_set_old_kernels(old);
             cudaMemsetAsync(out, 0xff, want.size() * 4, s);   // a row no kernel writes stays NaN
-            const auto run = [&] { basalt::kernels::native_expert_grouped(L, dptr, dstart, dcount, ddst, dtok, kCap, kEnt, xq, scratch, out, s, rows); };
+            const auto run = [&] {
+                basalt::kernels::native_expert_grouped(L, dptr, dstart, groups == kFew ? dcount_few : dcount, ddst, dtok, kCap, kEnt, xq,
+                                                       scratch, out, s, rows);
+            };
             run();
             cudaStreamSynchronize(s);
             const auto t0 = std::chrono::steady_clock::now();
@@ -67,11 +72,14 @@ static int grid_groups(cudaStream_t s, const basalt::kernels::NativeExpertLayout
             cudaMemcpy((old ? want : got).data(), out, want.size() * 4, cudaMemcpyDeviceToHost);
         }
         basalt::kernels::iq_set_old_kernels(false);
-        const bool finite = std::all_of(want.begin(), want.end(), [](float v) { return std::isfinite(v); });
+        // entry e's row is n - 1 - e: the live groups write the last rows, and the groups past them leave theirs alone
+        const auto written = want.end() - (ptrdiff_t) live * L.n_embd;
+        const bool complete = std::all_of(written, want.end(), [](float v) { return std::isfinite(v); }) &&
+                              std::all_of(want.begin(), written, [](float v) { return std::isnan(v); });
         const bool same = std::memcmp(want.data(), got.data(), want.size() * 4) == 0;
-        std::printf("bench gateless grid formats, %d groups of %d entries, %d group rows: %.1f us, older kernels %.1f us: %s\n", kGroups, n,
-                    (int) rows, us[0], us[1], same && finite ? "bitwise equal" : "MISMATCH");
-        failures += !same || !finite;
+        std::printf("bench gateless grid formats, %d groups of %d entries, %d group rows: %.1f us, older kernels %.1f us: %s\n", groups, live, rows,
+                    us[0], us[1], same && complete ? "bitwise equal" : "MISMATCH");
+        failures += !same || !complete;
     }
     for (void* p : held) cudaFree(p);
     return failures + (cudaGetLastError() != cudaSuccess);
