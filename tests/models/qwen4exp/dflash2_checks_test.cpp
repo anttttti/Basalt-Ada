@@ -95,6 +95,14 @@ int main() {
     check(dflash2_int(set, "a", ok1) == -7 && ok1 && dflash2_int(set, "b", ok2) == 0 && !ok2, "a setting past int's range is refused");
     ok1 = ok2 = true;
     check(dflash2_int(set, "c", ok1) == 0 && !ok1 && dflash2_int(set, "none", ok2) == 0 && !ok2, "a fractional or missing setting is refused");
+    // an older pack's name for a setting stands in for a missing one only
+    const Json older = entry("{\"n_layers\": 5, \"window\": 1.0, \"sliding_window\": 2048, \"heads\": 16, \"n_head\": 8}");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "layers", ok1, "n_layers") == 5 && ok1 && dflash2_int(older, "layers", ok2) == 0 && !ok2,
+          "an older pack's key is read where the loader names it");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "heads", ok1, "n_head") == 16 && ok1 && dflash2_int(older, "window", ok2, "sliding_window") == 0 && !ok2,
+          "a setting under its own key wins over the older key, also when it is refused");
     check(dflash2_stored_type(set.get("q")) == "Q8_0" && dflash2_stored_type(set.get("n")) == "BF16" && dflash2_stored_type(nullptr) == "BF16",
           "a tensor's stored type, BF16 when its record names none");
     check(dflash2_stored_bytes("BF16", 6400) == 12800 && dflash2_stored_bytes("Q8_0", 6400) == 6800 &&
