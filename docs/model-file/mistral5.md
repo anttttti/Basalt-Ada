@@ -81,8 +81,8 @@ The section and a new `meta` go past the file's end and the header is replaced i
 changes. `UNDO` (a new directory) keeps the old header and meta, and
 `convert.py --roll-back --into Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO` puts the file back bit for bit.
 `--verify` reads a pack as converted, so it goes before the drafter or after `--roll-back`.
-A drafting start refuses a `dflash2` record the engine does not run, with no fall back to the MTP block: `--spec 1` starts
-without a drafter, and `--roll-back` takes the section out.
+A start uses the section with `--drafter dflash2` and refuses a `dflash2` record the engine does not run, with no fall back to
+the MTP block. Without the flag the MTP block drafts and nothing reads the section.
 
 - **Tensors:** the 81 of the drafter's file. The fc, the five layers' attention projections (q, k, v, o) and MLP projections
   (gate, up, down) are NVFP4_PLANES, rounded once from BF16, the matrix's FP32 scale in its record. The norms, the

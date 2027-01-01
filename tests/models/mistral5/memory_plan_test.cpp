@@ -147,9 +147,12 @@ int check_drafter() {
         if (!ok) std::fprintf(stderr, "block drafter: %s\n", what), ++failures;
     };
     available = 60 * GiB;
+    const char* drafter = "dflash2";
+    std::string pack = drafter_pack;
     const auto plan = [&](int spec, int sessions = 1, GpuMode mode = GpuMode::One, uint64_t free = 14 * GiB) {
         basalt::model::MemoryAsk ask;
-        ask.req.paths = {drafter_pack};
+        ask.req.paths = {pack};
+        ask.req.drafter = drafter;
         ask.req.vram_reserve_given = true;
         ask.req.vram_reserve_mib = 512;
         ask.req.spec = spec;
@@ -195,7 +198,18 @@ int check_drafter() {
         check(!p.cards.empty() && p.cards[0].weights == block.cards[0].weights, "a start of several slots leaves the block drafter out");
         check(work_slots == 2, "the slots its rings are counted for");
     }
-    check(plan(4, 1, GpuMode::Tensor).experts_total == with_mtp, "a tensor pair leaves the MTP block's experts out");
+    // the section alone changes nothing: the MTP block drafts until --drafter names the other
+    for (const char* other : {"", "mtp"}) {
+        drafter = other;
+        const auto p = plan(4);
+        check(p.reason.empty() && p.experts_total == with_mtp, "a start without --drafter dflash2 leaves the MTP block's experts out");
+        check(!p.cards.empty() && p.cards[0].weights < block.cards[0].weights, "a start without --drafter dflash2 counts the block drafter");
+        check(plan(4, 1, GpuMode::Tensor).experts_total == with_mtp, "a tensor pair leaves the MTP block's experts out");
+    }
+    drafter = "dflash2";
+    pack = "plain";
+    check(plan(16).reason == "mistral5: --drafter dflash2: the pack has no dflash2 section", "a pack without the section is taken");
+    pack = drafter_pack;
     // beside a peer the block drafter runs as on one card
     const auto peer = plan(16, 1, GpuMode::Peer);
     check(peer.reason.empty() && peer.experts_total == target, "a peer start keeps the MTP block's experts");
@@ -204,7 +218,9 @@ int check_drafter() {
 
     drafter_ok = false;
     check(plan(16).reason == "mistral5: dflash2: a record this engine does not run", "a refused record's message");
-    check(plan(0).reason.empty() && plan(4, 1, GpuMode::Tensor).reason.empty(), "a start without the block drafter reads its record");
+    check(plan(0).reason.empty(), "a start without drafts reads the block drafter's record");
+    drafter = "";
+    check(plan(4).reason.empty() && plan(4, 1, GpuMode::Tensor).reason.empty(), "a start with the MTP block reads the block drafter's record");
     drafter_ok = true;
     std::remove(drafter_pack.c_str());
     return failures;

@@ -41,6 +41,8 @@ joins the pack as its `dflash2` section, 0.51 GiB ([model file](../model-file/mi
 python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
 ```
 
+A start drafts with it under `--drafter dflash2`; without the flag the MTP block drafts.
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -62,11 +64,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts. A pack with a `dflash2` section drafts with that DFlash 2
-  block drafter instead on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft head,
-  the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
-  (10 MiB). A saved state carries them, so a conversation read back from the cache drafts on as before. Tensor mode keeps
-  the MTP block.
+  layer of its own, the same head; it chains up to three drafts. With `--drafter dflash2` the pack's DFlash 2 block
+  drafter takes its place on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft
+  head, the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
+  (10 MiB). A saved state carries them, so a conversation read back from the cache drafts on as before. Tensor mode
+  refuses it.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -315,8 +317,10 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
-  Where the pack's DFlash 2 drafter runs the default is 16, its whole block; with one slot greedy lookup goes past it as
-  above, and `--gpu-plan` and the start's `block drafter` line count its memory.
+  With `--drafter dflash2` the default is 16, its whole block; with one slot greedy lookup goes past it as above, and
+  `--gpu-plan` and the start's `block drafter` line count its memory.
+- `--drafter mtp|dflash2`: the MTP block (default) or the pack's DFlash 2 drafter, which takes longer drafts of text that is
+  easy to foresee (code, tables, edits) and fewer of free text.
 - `--kv fp8|int8|k8v4|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

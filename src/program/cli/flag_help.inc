@@ -164,7 +164,7 @@
 "  --drafter NAME       a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\n"
 "                       DFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\n"
 "                       not with a layer split or gpu-mode tensor), dflash2 (the plain block drafter, the default otherwise)\n"
-"                       or mtp (the default of a pack without a block drafter)\n"
+"                       or mtp (the default of a pack without a block drafter, and of Mistral 5 Nano)\n"
 "  --dmtp-weights FORMAT  the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)\n"
 "  --draft-vocab FILE   the token list the drafter's head scores instead of the model's own: a text\n"
 "                       list of ids where the engine ships one (none = every token), else int32 ids as\n"

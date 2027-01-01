@@ -48,11 +48,13 @@ struct DflashGeometry {
     uint64_t ring_bytes() const { return (uint64_t) layers * 2 * ring_cells() * n_kv * hd * 2; }
 };
 
-/// The start runs the pack's block drafter: one card or beside a peer, drafting on. A tensor pair keeps the MTP block.
-inline bool dflash_runs(const model::LoadRequest& req, bool pack_has_drafter) {
-    return pack_has_drafter && req.spec >= 2 &&
-           (req.gpus.cards.size() <= 1 || req.gpus.mode == program::GpuMode::Peer);
+/// The start runs the pack's block drafter in the MTP block's place: --drafter dflash2, drafting on.
+inline bool dflash_runs(const model::LoadRequest& req) { return req.drafter == "dflash2" && req.spec >= 2; }
+/// The start names the block drafter and its pack has none.
+inline bool dflash_missing(const model::LoadRequest& req, const core::ModelFile& pack) {
+    return req.drafter == "dflash2" && pack.range("dflash2").empty();
 }
+inline constexpr const char* kNoDflash = "--drafter dflash2: the pack has no dflash2 section";
 
 /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its fp32 multiplier).
 struct DflashMat {

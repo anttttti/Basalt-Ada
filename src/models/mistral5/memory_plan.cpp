@@ -375,8 +375,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // the block drafter, where the start runs it, drafts in the MTP block's place, whose experts (the pack's last layer)
     // nothing reads then or without a drafter (plan())
+    if (dflash_missing(req, read.pack.file)) {
+        p.reason = std::string("mistral5: ") + kNoDflash;
+        return;
+    }
     const core::FileRange section = read.pack.file.range("dflash2");
-    const bool dflash = dflash_runs(req, !section.empty());
+    const bool dflash = dflash_runs(req);
     DflashGeometry dg;
     if (std::string err; dflash && !Dflash::parse(read.pack.file.meta(), g, section.size(), dg, err)) {
         p.reason = "mistral5: " + err;

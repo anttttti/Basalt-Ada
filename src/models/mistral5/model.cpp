@@ -470,7 +470,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     flags_ = req;
     // the MTP block's experts are the pack's last layer: without the block nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn). The block drafter, which drafts in its place, routes none
-    const bool dflash = dflash_runs(req, !pack_.file.range("dflash2").empty());
+    if (dflash_missing(req, pack_.file)) return {model::Status::Error, std::string("mistral5: ") + kNoDflash};
+    const bool dflash = dflash_runs(req);
     const bool want_mtp = pack_.geo.mtp_layers > 0 && req.spec >= 2 && !dflash;
     if (!want_mtp) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
