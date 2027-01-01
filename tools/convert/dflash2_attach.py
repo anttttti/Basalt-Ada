@@ -88,18 +88,23 @@ def stored_type(name: str, shape: list[int]) -> str:
     return "BF16"
 
 
-def nvfp4_fits(shape: list[int]) -> bool:
-    """A 2-D shape the NVFP4 planes run: rows a multiple of 128, K a multiple of 64 (nvfp4_planes.hpp's fits)."""
-    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
+# the K an NVFP4 product steps by: the planes' own, and the mistral5 engine's window products' (window_gemm.hpp's k_chunk;
+# their Q8_0 and BF16 step by 128)
+PLANES_K, WINDOW_PLANES_K = 64, 256
 
 
-def section_types(tensors: dict) -> dict[str, str]:
-    """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
-    ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
-    and down are decided on their own."""
+def nvfp4_fits(shape: list[int], step: int = PLANES_K) -> bool:
+    """A 2-D shape the NVFP4 planes run: rows a multiple of 128 (nvfp4_planes.hpp's fits), K a multiple of `step`."""
+    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % step == 0
+
+
+def section_types(tensors: dict, step: int = PLANES_K) -> dict[str, str]:
+    """Each tensor's stored type: the NVFP4 planes where a projection fits at `step`, else stored_type's Q8_0 or BF16.
+    A group ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise;
+    fc, o and down are decided on their own."""
     def one(name: str, shape: list[int]) -> str:
         kind = stored_type(name, shape)
-        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
+        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape, step) else kind
 
     types = {name: one(name, t["shape"]) for name, t in tensors.items()}
     groups = {}
@@ -133,11 +138,11 @@ def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None 
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
-def write_section(path: Path, tensors: dict, out) -> None:
+def write_section(path: Path, tensors: dict, out, step: int = PLANES_K) -> None:
     """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
     decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
-    types = section_types(tensors)
+    types = section_types(tensors, step)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)
@@ -170,11 +175,13 @@ def check_mistral5(cfg: dict, dc: dict, targets: list[int], vocab: int) -> None:
     block, mask = int(dc.get("block_size") or cfg["block_size"]), int(dc["mask_token_id"])
     heads, kv, hd = int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]), int(cfg["head_dim"])
     rank, top = int(dc["selector_rank"]), int(dc["selector_top_k"])
+    wide, ff = int(cfg["hidden_size"]), int(cfg["intermediate_size"])
     for ok, what in ((cfg.get("is_causal") is True, "a causal block"),
                      (2 <= block <= 16, f"blocks of 2 to 16 rows, not {block}"),
                      (0 <= mask < vocab, f"a mask token of the vocabulary, not {mask}"),
                      (hd == 128 and kv > 0 and heads % kv == 0 and heads // kv <= 16,
                       f"heads of 128, at most 16 to a KV head, not {heads} of {hd} over {kv}"),
+                     (wide % 128 == 0 and ff % 128 == 0, f"widths in 128s, not {wide} and an MLP of {ff}"),
                      (0 < rank <= 1024 and rank % 32 == 0, f"a selector rank in 32s up to 1024, not {rank}"),
                      (1 <= top <= 64, f"1 to 64 selector candidates, not {top}")):
         if not ok:
@@ -270,7 +277,7 @@ def add_dflash2(a, source_record=None) -> None:
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
-        write_section(src, rec["tensors"], tmp)
+        write_section(src, rec["tensors"], tmp, WINDOW_PLANES_K if arch == "mistral5" else PLANES_K)
         rec["bytes"] = tmp.tell()
         tmp.close()
         meta["dflash2"] = rec

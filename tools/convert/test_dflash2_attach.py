@@ -101,6 +101,11 @@ class SectionTypes(unittest.TestCase):
                    "layers.1.mlp.up_proj.weight": {"shape": [128, 48]}}
         self.assertEqual(set(D.section_types(tensors).values()), {"BF16"})
 
+    def test_planes_at_a_wider_step(self):
+        tensors = {"layers.0.self_attn.o_proj.weight": {"shape": [256, 128]}, "fc.weight": {"shape": [256, 768]}}
+        self.assertEqual(list(D.section_types(tensors).values()), ["NVFP4_PLANES"] * 2)
+        self.assertEqual(list(D.section_types(tensors, D.WINDOW_PLANES_K).values()), ["Q8_0", "NVFP4_PLANES"])
+
     def test_fallback_chain(self):
         tensors = {"fc.weight": {"shape": [256, 48]},                            # K in neither 64s nor 32s
                    "layers.0.mlp.gate_proj.weight": {"shape": [256, 32]},        # K in 32s, not in 64s
@@ -221,24 +226,24 @@ class TargetLayers(unittest.TestCase):
         self.assertNotIn("target_layers", r)
 
 
-H, VOCAB, RANK = 128, 300, 32
+H, VOCAB, RANK = 256, 300, 32
 PATTERN = "M-M*EME-"   # mixers at 0, 2, 3 and 5, an MLP at 1 and 7, experts at 4 and 6
 
 
-def drafter_shapes(n_targets: int) -> dict[str, list[int]]:
+def drafter_shapes(n_targets: int, heads: int = 2) -> dict[str, list[int]]:
     """A one-layer drafter's tensors at widths the NVFP4 planes run."""
-    by_suffix = {"fc.weight": [H, H * n_targets], "q_proj.weight": [256, H], "k_proj.weight": [128, H],
-                 "v_proj.weight": [128, H], "o_proj.weight": [H, 256], "gate_proj.weight": [2 * H, H],
+    by_suffix = {"fc.weight": [H, H * n_targets], "q_proj.weight": [128 * heads, H], "k_proj.weight": [128, H],
+                 "v_proj.weight": [128, H], "o_proj.weight": [H, 128 * heads], "gate_proj.weight": [2 * H, H],
                  "up_proj.weight": [2 * H, H], "down_proj.weight": [H, 2 * H], "kernel_projection.weight": [H // 4, H],
                  "base_kernel": [2, 2, H], "q_norm.weight": [128], "k_norm.weight": [128],
                  "hidden_projection.weight": [RANK, H], "codebook": [VOCAB, RANK]}
     return {n: next((s for k, s in by_suffix.items() if n.endswith(k)), [H]) for n in sorted(D.wanted(1))}
 
 
-def write_drafter(d: Path, targets: list[int], **dflash) -> dict[str, list[int]]:
+def write_drafter(d: Path, targets: list[int], heads: int = 2, **dflash) -> dict[str, list[int]]:
     """A drafter directory: model.safetensors (random BF16) and config.json, `dflash` added to its dflash_config."""
     d.mkdir()
-    shapes = drafter_shapes(len(targets))
+    shapes = drafter_shapes(len(targets), heads)
     rng = np.random.default_rng(11)
     head, body = {}, b""
     for name, shape in shapes.items():
@@ -249,7 +254,7 @@ def write_drafter(d: Path, targets: list[int], **dflash) -> dict[str, list[int]]
     (d / "model.safetensors").write_bytes(len(text).to_bytes(8, "little") + text + body)
     (d / "config.json").write_text(json.dumps({
         "architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1, "hidden_size": H, "vocab_size": VOCAB,
-        "layer_types": ["sliding_attention"], "sliding_window": 32, "is_causal": True, "num_attention_heads": 2,
+        "layer_types": ["sliding_attention"], "sliding_window": 32, "is_causal": True, "num_attention_heads": heads,
         "num_key_value_heads": 1, "head_dim": 128, "intermediate_size": 2 * H, "rope_theta": 1e4,
         "dflash_config": {"conv_kernel_size": 2, "target_layer_ids": targets, "block_size": 16, "mask_token_id": 9,
                           "conv_group_size": 16, "selector_rank": RANK, "selector_top_k": 4} | dflash}))
@@ -314,6 +319,18 @@ class Attach(unittest.TestCase):
             self.assertEqual("scale" in t, n in planes, n)
         self.assertEqual(max(t["offset"] + t["bytes"] for t in tensors.values()), rec["bytes"])
 
+    def test_mistral5_projection_outside_the_planes_step(self):
+        # an odd number of heads: the o projection's K is no multiple of the 256 the engine's NVFP4 products step by
+        for heads, kind in {1: "Q8_0", 3: "Q8_0", 4: "NVFP4_PLANES"}.items():
+            with self.subTest(heads):
+                pack = self.t / f"heads{heads}.basalt"
+                write_pack(pack, "mistral5", layer_pattern=PATTERN)
+                write_drafter(self.t / f"d{heads}", [3, 5, 8], heads=heads, tap_mode="readout")
+                tensors = self.attach(pack, self.t / f"d{heads}")["tensors"]
+                self.assertEqual({n: t["type"] for n, t in tensors.items() if n.endswith("self_attn.o_proj.weight")},
+                                 {"layers.0.self_attn.o_proj.weight": kind})
+                self.assertEqual(tensors["layers.0.self_attn.q_proj.weight"]["type"], "NVFP4_PLANES")
+
     def test_mistral5_tap_mode(self):
         write_drafter(self.t / "none", [3, 5, 8])
         self.assertEqual(self.refused(self.mistral, self.t / "none"),
@@ -342,7 +359,8 @@ class Attach(unittest.TestCase):
             with self.subTest(name):
                 write_drafter(self.t / name, [3, 5, 8], tap_mode="readout", **setting)
                 self.assertIn("the engine runs", self.refused(self.mistral, self.t / name))
-        for name, setting in {"causal": {"is_causal": False}, "head_dim": {"head_dim": 64}, "kv": {"num_key_value_heads": 3}}.items():
+        for name, setting in {"causal": {"is_causal": False}, "head_dim": {"head_dim": 64}, "kv": {"num_key_value_heads": 3},
+                              "ff": {"intermediate_size": 2 * H + 64}}.items():
             with self.subTest(name):
                 write_drafter(self.t / name, [3, 5, 8], tap_mode="readout")
                 cfg = self.t / name / "config.json"
