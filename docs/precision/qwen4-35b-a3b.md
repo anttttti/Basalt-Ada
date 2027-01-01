@@ -312,6 +312,25 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
 
+### Native GGUF GSQ-RCO `IQ3_XXS` (fused int8 v2 prefill with i-quant down rows)
+
+Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing the fused int8 v2 prompt path with the MMQ prompt path on the same pack (`IQ2` and `IQ3` rows; 39 of 40 layers take v2, the layer with `IQ1_M` gate/up rows stays on MMQ), 7,000 experts resident in both. On the test card the v2 path starts at prompt chunks of 5,120 tokens, which only the 7 long conversations reach. For the run over all conversations a test build lowered that threshold to 65 tokens, so that shorter prompts take the v2 path too.
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| MMQ prefill, chunks >= 5,120 | 7 long convs (4,011 rows) | 0.10703 ± 0.00844 | 91.40 ± 0.49% | 1.09946 ± 0.00838 |
+| Fused int8 v2 prefill, chunks >= 5,120 | 7 long convs (4,011 rows) | 0.10658 ± 0.00671 | 91.50 ± 0.38% | 1.10250 ± 0.00752 |
+| MMQ prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16154 ± 0.00778 | 90.12 ± 0.36% | 1.15278 ± 0.00797 |
+| Fused int8 v2 prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16188 ± 0.00781 | 90.13 ± 0.37% | 1.15277 ± 0.00797 |
+
+Paired on the same rows, v2 against MMQ is `dKLD +0.00034 ± 0.00028` and `dtop-1 +0.015 ± 0.025` points over all 417 conversations (108 of them identical in every row; of the others 159 lower and 150 higher), and `dKLD -0.0004 ± 0.0020` and `dtop-1 +0.10 ± 0.22` points on the 7 long conversations (3 lower, 4 higher): no measurable difference, all within the 95% interval.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-MTP-DFlash2.basalt --quality ref_qwen4_35b_assistant.safetensors \
+  --quality-role assistant --quality-max-context 36864 --quality-boot 2000 -- \
+  --kv int8 --spec 0 --max-context 36864 --ple-io ram --ram-reserve-mib 3072 --expert-cache 7000 --adapt-swaps 0 --reproducible
+```
+
 ### Native GGUF `UD-IQ3_XXS` (AVX-512 IQ gate/up rows without VBMI)
 
 Scored over the [quality suite](quality-suite.md) (`410` of `417` conversations, the ones that fit `--max-context 5120`, `201,448` assistant rows, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing `main` (`d45ef318c`) against this change (`3e3c3912e`) on the same `UD-IQ3_XXS` pack, on a CPU with AVX-512 F/BW/VL/DQ/VNNI and no VBMI. Gate/up rows are `IQ3_XXS` in layers 0-23 and `IQ3_S` in layers 32-39 (`IQ4_XS` in layers 24-31, unchanged). The expert cache is capped at `3,000` MiB, so non-resident experts run on the CPU tier: on `main` through the AVX2 rows, with this change through the AVX-512 rows.
