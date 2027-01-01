@@ -442,6 +442,8 @@ private:
     /// The first kept[i] rows of each session's last window into its rings. The windows share the taps: a session whose rows
     /// another window's have replaced is passed over (its context starts over at its next draft), as is one already kept.
     bool dflash_keep(Session* const* ss, const int* kept, int count, std::string& err);
+    /// The same for the last window of a read, every row of which stays: before another session's window takes the taps.
+    bool dflash_keep_read(std::string& err);
     /// The checks before a block of `n` drafts at `pos` (the state settled to pos): the drafts it can make (0: none).
     model::Result dflash_ready(int64_t pos, int& n);
     model::Result dflash_begin(int32_t anchor, int64_t pos, int n);

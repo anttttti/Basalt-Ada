@@ -33,6 +33,11 @@ bool Session::dflash_keep(Session* const* ss, const int* kept, int count, std::s
     return on.empty() || df->commit_batch(on.data(), (int) on.size(), df->window_taps(), stream_, err);
 }
 
+bool Session::dflash_keep_read(std::string& err) {
+    Session* self = this;
+    return dflash_keep(&self, &win_rows_, 1, err);
+}
+
 model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
     if (!m_.dflash() || n < 1) return {};
     std::vector<Session*> ss((size_t) n);

@@ -337,10 +337,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     head_rows_ = 0;
-    if (win_rows_ > 0) {   // the last window's rows are all kept: into the drafter's rings before another slot's window
-        Session* self = this;
-        if (!dflash_keep(&self, &win_rows_, 1, err)) return {model::Status::Error, "mistral5: " + err};
-    }
+    if (!dflash_keep_read(err)) return {model::Status::Error, "mistral5: " + err};
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
@@ -548,6 +545,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         }
     }
     head_rows_ = 0;
+    if (!dflash_keep_read(err)) return {model::Status::Error, "mistral5: " + err};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
     stale_ = false;
