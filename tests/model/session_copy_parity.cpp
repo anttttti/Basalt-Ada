@@ -142,10 +142,11 @@ void exercise(model::Started& started, int n, bool image, bool drafts, bool same
     }
     require(src.set_history(ids.data(), n), "set source history");
     const auto checkpoint = save(src, n);
-    std::vector<core::ConversationKv> source_cells, copied_cells;
-    require(src.save_cells(source_cells, n), "save source cells at checkpoint");
+    // Before the cells are saved: an MTP block writes the last row's cell when it drafts behind it.
     const Drafts proposed = same_drafts ? probe_drafts(src, 0, n, desc.n_vocab) : Drafts{};
     require(!same_drafts || !proposed.ids.empty(), "the named drafter proposed nothing after the prompt");
+    std::vector<core::ConversationKv> source_cells, copied_cells;
+    require(src.save_cells(source_cells, n), "save source cells at checkpoint");
     read(dst, std::vector<int32_t>(29, (int32_t) (desc.n_vocab - 1)));
     const auto old = save(dst, 29);
     ForeignSession foreign;
