@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -481,8 +482,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
-    // the grid formats' own pair of kernels: plain launches, so only where the chain of dependents is not available
-    const bool iq_rows = ACT == Act::Relu2 && !sm90 && !v1 && !g_old_kernels && iq_rows_usable(L);
+    // the grid formats' own pair of kernels, on the architecture they were timed on
+    const bool iq_rows = ACT == Act::Relu2 && core::kCudaCC == 86 && !v1 && !g_old_kernels && iq_rows_usable(L);
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so padded small plans with few entries still fall back.
     const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
