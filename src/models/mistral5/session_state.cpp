@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -460,13 +461,15 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
     return {{m_.device(), held}};
 }
 
-// The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
+// The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state or
+// the block drafter's rings, without which its drafts would start over from an empty context.
 // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
 // kept rows.
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
-    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    if (m_.tp2()) return 4 + 2 * one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    return one + (m_.dflash() ? sizeof(DflashSpan) + m_.dflash()->geo().ring_bytes() : 0);
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -488,6 +491,12 @@ void Session::running_view(core::RunningState& st) const {
     st.regions.push_back({gs_, gs_floats_ * 4});
     st.regions.push_back({gconv_, conv});
     if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    if (const Dflash* const df = m_.dflash()) {
+        const DflashSpan held = dfs_.span(win_pos_);
+        st.head.resize(sizeof held);
+        std::memcpy(st.head.data(), &held, sizeof held);
+        st.regions.push_back(df->rings(dfs_));
+    }
     st.stream = stream_;
     if (m_.tp2()) {
         st.head = {'T', 'P', '2', 1};
@@ -501,6 +510,11 @@ void Session::running_view(core::RunningState& st) const {
 
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    DflashSpan held;
+    if (m_.dflash() && head) std::memcpy(&held, head, sizeof held);
+    const bool drafter_held = dfs_.restored(held, pos);
+    if (m_.dflash() && !drafter_held)
+        return {model::Status::Error, "mistral5: the checkpoint's drafter context is not of its position"};
     if (pos > cells_valid_) return {model::Status::Error, "mistral5: restored checkpoint past valid cells"};
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
@@ -509,7 +523,6 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
-    dfs_.reset(pos);   // its rings may hold another conversation's rows, and no state keeps them
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;

@@ -11,6 +11,7 @@
 // model checks every draft: drafts change only the speed.
 #pragma once
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
@@ -79,6 +80,11 @@ struct DflashTarget {
     int n_vocab = 0;
 };
 
+/// The positions from .. end - 1 a saved state's rings hold: the host part of the drafter's share of a running state.
+struct DflashSpan {
+    int64_t from = 0, end = 0;
+};
+
 /// One session's drafter: its rings, what they hold, and its last block's drafts.
 struct DflashState {
     std::vector<uint16_t*> k, v;   ///< [layer] [cells][n_kv][hd], position p in cell p % cells
@@ -89,6 +95,17 @@ struct DflashState {
 
     /// The conversation stands at `pos` and the rings hold none of it.
     void reset(int64_t pos) { from = end = pos, pending = 0; }
+
+    /// What the rings hold for a conversation that stands at `pos`: the rows before it, none when they stop short of it.
+    DflashSpan span(int64_t pos) const { return {end < pos ? pos : std::min(from, pos), pos}; }
+    /// The rings hold a saved state's bytes again, a conversation that stands at `pos`. False, with none of it held, when
+    /// `held` is not such a state's.
+    bool restored(const DflashSpan& held, int64_t pos) {
+        reset(pos);
+        if (held.end != pos || held.from < 0 || held.from > pos) return false;
+        from = held.from;
+        return true;
+    }
 };
 
 /// A session's rows in a commit of several: tap rows row0 .. row0 + rows - 1 at positions pos .. pos + rows - 1.
@@ -133,6 +150,8 @@ public:
     /// Gives a session its rings and its place for drafts: the slots' in turn; a session past them gets rings of its own and
     /// shares a place.
     bool open(DflashState& st, std::string& err);
+    /// The device bytes of a session's rings, one range: a saved state keeps them with the state's span().
+    core::DeviceRegion rings(const DflashState& st) const { return {st.k.front(), d_.ring_bytes()}; }
 
     const DflashGeometry& geo() const { return d_; }
     int drafts() const { return d_.block - 1; }

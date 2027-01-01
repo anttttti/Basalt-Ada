@@ -2,10 +2,10 @@
 // small made-up weights: a commit in one call against the same rows in several and past the rings' turn, a gap and a
 // step back, a block's drafts against the drafter worked out on the CPU here (fc, the norms, the convolutions, the causal
 // attention over the sliding window, the MLP, the head and the selector's walk; rounded where the runtime stores bf16
-// rows, fp16 cells and q8_1 rows, summed in double), a block cut short, the window's lower edge, a subset head, the
-// projections in NVFP4, and work_bytes against the device memory init and open take at the pack's shape. Then several
-// sessions' commits and blocks in one call against each session's own calls on a drafter of one slot: the same bits, as
-// every kernel of the drafter gives a row the bits its session alone gives it.
+// rows, fp16 cells and q8_1 rows, summed in double), a block cut short, the window's lower edge, a saved state put back, a
+// subset head, the projections in NVFP4, and work_bytes against the device memory init and open take at the pack's shape.
+// Then several sessions' commits and blocks in one call against each session's own calls on a drafter of one slot: the same
+// bits, as every kernel of the drafter gives a row the bits its session alone gives it.
 #include "models/mistral5/dflash.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -720,6 +720,40 @@ bool same_drafts(const Got& a, const Got& b) {
     return a.pending == b.pending && a.ids == b.ids && std::memcmp(a.conf.data(), b.conf.data(), a.conf.size() * sizeof(float)) == 0;
 }
 
+// A saved state (the rings' bytes and their span) put back over another conversation's rows drafts what the session drafted
+// where it was saved, also for a position a few rows back; a span of another position holds nothing.
+void test_saved_state() {
+    Rig r(false, false);
+    const Taps a = make_taps(r.net, 150, 11), b = make_taps(r.net, 100, 12);
+    DflashState st = r.open(), short_by_ten = r.open();
+    commit(r, st, a, 0, 150, 0);
+    commit(r, short_by_ten, a, 0, 140, 0);
+    const basalt::core::DeviceRegion at = r.df.rings(st);
+    cudaStreamSynchronize(r.s);
+    const std::vector<uint8_t> saved = kt::host(static_cast<const uint8_t*>(at.dev), at.bytes);
+    const DflashSpan held = st.span(150), back = st.span(140);
+    const Got want = run_draft(r, st, 7, 150, 15), want_back = run_draft(r, short_by_ten, 7, 140, 15);
+    const auto put_back = [&](const DflashSpan& x, int64_t pos) {
+        st.reset(0);
+        commit(r, st, b, 0, 100, 0);
+        cudaStreamSynchronize(r.s);
+        expect(cudaMemcpy(at.dev, saved.data(), at.bytes, cudaMemcpyHostToDevice) == cudaSuccess, "the saved rings written back");
+        return st.restored(x, pos);
+    };
+    bool ok = put_back(held, 150);
+    const Got got = run_draft(r, st, 7, 150, 15);
+    expect(ok && want.pending == 15 && same_drafts(got, want), "a saved state put back: the drafts of the session that saved it, %d of them", got.pending);
+    ok = put_back(back, 140);
+    const Got got_back = run_draft(r, st, 7, 140, 15);
+    expect(ok && want_back.pending == 15 && same_drafts(got_back, want_back), "saved ten rows back: the drafts of a session that stands there, %d of them",
+           got_back.pending);
+    ok = put_back(held, 149);
+    const Got none = run_draft(r, st, 7, 149, 15);
+    const DflashSpan past = short_by_ten.span(150);
+    expect(!ok && none.pending == 0 && past.from == 150 && past.end == 150,
+           "a span of another position is refused and drafts nothing (%d), rings short of the position save none of it", none.pending);
+}
+
 // The members' windows and blocks in one call each on a drafter of their slots, against each member's own calls on a drafter
 // of one slot (the lone path's scratch): the rings, what they hold, the drafts and their chances, bit for bit.
 void expect_batch(const char* what, const std::vector<Member>& m, bool nvfp4, bool subset) {
@@ -861,6 +895,7 @@ int main() {
     test_gap_and_step_back();
     test_draft();
     test_window_edge();
+    test_saved_state();
     test_subset_head();
     test_nvfp4();
     test_batches();
