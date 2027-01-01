@@ -47,6 +47,9 @@ template <int WT, bool GU> struct V2 {
     // bytes per row of a raw buffer: >= RB + CG - 2 (the blobs are 2-byte aligned), a multiple of 16
     static constexpr int SLOT = WT == T_Q4_K ? 96 : (RB + CG - 2 <= 80 ? 80 : 112);
     static constexpr int NP = SLOT / CG;
+    // the raw copies a thread issues in a row: 4-byte pieces go in a short loop, since all of a row's written out keep
+    // more addresses alive than there are registers, and the chunk loop then spills
+    static constexpr int CP_UNROLL = CG == 4 ? 4 : V2_WR * NP / V2_THREADS;
     static constexpr bool P16 = GU && per16(WT);            // a scale per 16 values: two m16n8k16 per sub-block
     static constexpr int ACT_BYTES = V2_NR * V2_CSTR + (HAS_MIN ? 8 : 4) * V2_NR * 4;
     static constexpr int ACT_CP = HAS_MIN ? 16 : 12;        // 8x cp16 codes + 4x cp4 d_x (+ 4x cp4 s_x for Q4_K)
@@ -155,7 +158,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         auto load_raw = [&](int u) {                            // unit u of every row into buffer u & 1
             const int dst = C::OFF_RAW + (u & 1) * C::RAWBUF;
             const int off = unit_off(u), len = unit_len(u);
-#pragma unroll
+#pragma unroll (C::CP_UNROLL)
             for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
                 const uint8_t* a = row_ptr(blob, fb, r) + off;
