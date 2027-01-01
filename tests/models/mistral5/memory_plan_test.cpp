@@ -188,7 +188,9 @@ int check_drafter() {
     check(plan(16, 1, GpuMode::One, least).why.find(room) == std::string::npos, "a card with its scratch's room is refused for it");
 
     // several slots run it as one does, their rings beside the scratch
-    for (const auto& p : {plan(16, 2), plan(16, 2, GpuMode::Peer)}) {
+    for (const GpuMode mode : {GpuMode::One, GpuMode::Peer}) {
+        work_slots = 0;
+        const auto p = plan(16, 2, mode);
         check(p.reason.empty() && p.experts_total == target, "a start of several slots keeps the MTP block's experts");
         check(!p.cards.empty() && p.cards[0].weights == block.cards[0].weights, "a start of several slots leaves the block drafter out");
         check(work_slots == 2, "the slots its rings are counted for");

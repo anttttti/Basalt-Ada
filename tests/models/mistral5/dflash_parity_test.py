@@ -14,7 +14,7 @@ How a block's drafts are held, with `--tol` the room left for the engine's round
 product's activations to BF16 and keeps keys and values in fp16; the reference prints how far that rounding moves its own
 logits and scores on the case, which is what --tol has to cover: little on the synthetic weights, far more on a trained
 drafter's over random taps and a random target, which its first layer amplifies):
-  - the engine gives as many drafts as the reference;
+  - the engine gives as many drafts as the reference, and every chance is a share in 0 .. 1;
   - a draft that differs fails unless a rounding inside tol can turn the reference's pick into it (`turned`); when it
     can, the block's later drafts follow another token, and each is held only to be a token that can stand among its
     row's candidates (a row's logits do not depend on the picks before it);
@@ -78,11 +78,13 @@ def edges(logit: np.ndarray, k: int) -> tuple[float, float]:
     return float(top[k - 1]), float(top[k])
 
 
-def turned(logit: np.ndarray, score: np.ndarray, k: int, want: int, got: int, tol: float) -> bool:
+def turned(logit: np.ndarray, score: np.ndarray, k: int, got: int, tol: float) -> bool:
     """Whether a row's logits and scores, each moved by at most tol, can make `got` its pick instead of `want`: got can
-    stand among the k candidates, and it comes level with want or want can leave them."""
+    stand among the k candidates, and it comes level with every other token that cannot leave them (want, when it can't)."""
     last, out = edges(logit, k)
-    return bool(last - logit[got] <= 2 * tol and (score[want] - score[got] <= 2 * tol or logit[want] - out <= 2 * tol))
+    stay = logit - out > 2 * tol
+    stay[got] = False
+    return bool(last - logit[got] <= 2 * tol and score[stay].max(initial=-np.inf) - score[got] <= 2 * tol)
 
 
 def hold(ref: dict, ids: np.ndarray, conf: np.ndarray, tol: float) -> tuple[int, str | None]:
@@ -91,6 +93,8 @@ def hold(ref: dict, ids: np.ndarray, conf: np.ndarray, tol: float) -> tuple[int,
     k = ref["top_k"]
     if len(ids) != len(ref["ids"]):
         return 0, f"{len(ids)} drafts, the reference has {len(ref['ids'])}"
+    if (bad := np.flatnonzero(~((conf >= 0) & (conf <= 1)))).size:   # no share of a softmax, a NaN among them
+        return 0, f"draft {bad[0]}'s chance is {conf[bad[0]]}"
     held = len(ids)
     for j, (got, want) in enumerate(zip(ids.tolist(), ref["ids"].tolist())):
         logit = ref["logits"][j]
@@ -100,10 +104,10 @@ def hold(ref: dict, ids: np.ndarray, conf: np.ndarray, tol: float) -> tuple[int,
         if j > held:
             continue
         if got != want:
-            if not turned(logit, ref["scores"][j], k, want, got, tol):
+            if not turned(logit, ref["scores"][j], k, got, tol):
                 return j, f"draft {j} is {got}, the reference's is {want} and no rounding inside {tol} turns it"
             held = j
-        elif not np.isfinite(conf[j]) or (abs(float(conf[j]) - float(ref["chance"][j])) > tol / 2 and last - out > 2 * tol):
+        elif abs(float(conf[j]) - float(ref["chance"][j])) > tol / 2 and last - out > 2 * tol:
             return j, f"draft {j}'s chance is {conf[j]:.4f}, the reference's {ref['chance'][j]:.4f}"
     return held, None
 

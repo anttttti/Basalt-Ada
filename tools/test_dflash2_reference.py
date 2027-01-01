@@ -224,8 +224,8 @@ class DrafterTest(unittest.TestCase):
                 order = np.argsort(-(logit + move), kind="stable")[:8]
                 got = int(order[np.argmax((score + move)[order])])
                 turns += got != want
-                self.assertTrue(got == want or P.turned(logit, score, 8, want, got, tol))
-            self.assertFalse(P.turned(logit, score, 8, want, int(np.argmin(logit)), tol))
+                self.assertTrue(got == want or P.turned(logit, score, 8, got, tol))
+            self.assertFalse(P.turned(logit, score, 8, int(np.argmin(logit)), tol))
             prev = want
         self.assertGreater(turns, 20)
         self.assertTrue(((full["chance"] > 1 / 8) & (full["chance"] <= 1)).all())
@@ -296,12 +296,18 @@ class HoldTest(unittest.TestCase):
         return held, failure is None
 
     def test_turned(self):
-        row = lambda j, got, tol: P.turned(self.ref["logits"][j], self.ref["scores"][j], 2, int(self.ref["ids"][j]), got, tol)
+        row = lambda j, got, tol: P.turned(self.ref["logits"][j], self.ref["scores"][j], 2, got, tol)
         self.assertEqual([row(0, got, 0.1) for got in (0, 2, 4)], [False, False, False])   # 2 behind; level but not a candidate
         self.assertEqual([row(0, 0, 1.0), row(0, 2, 1.0), row(0, 4, 2.5)], [True, True, True])
         self.assertEqual([row(1, 0, 0.1), row(1, 0, 0.04)], [True, False])                 # 0.1 behind
         self.assertEqual([row(2, 2, 0.1), row(2, 2, 0.04)], [True, False])                 # ahead once a candidate
         self.assertEqual([row(2, 1, 0.1), row(2, 1, 0.6)], [False, True])                  # 1 behind, till the pick can leave
+
+    def test_turned_by_a_candidate_that_stays(self):
+        # token 2 is the pick and can leave the three; then token 0 wins, never token 1, which token 0 stays ahead of
+        logit, score = np.array([10, 9, 8, 7.9]), np.array([3.0, 2, 4, 0])
+        self.assertEqual([P.turned(logit, score, 3, got, 0.1) for got in (0, 1, 3)], [True, False, False])
+        self.assertTrue(P.turned(logit, score, 3, 1, 0.5))
 
     def test_hold(self):
         self.assertEqual(self.held([1, 1, 0], [0.5, 0.44, 0.9]), (3, True))
@@ -313,7 +319,11 @@ class HoldTest(unittest.TestCase):
         self.assertEqual(self.held([1, 0, 1], [0.5, 0.4, 0.9], tol=0.04), (1, False))
         self.assertEqual(self.held([1, 1, 0], [0.5, 0.5, 0.9]), (1, False))      # a chance off by 0.1
         self.assertEqual(self.held([1, 1, 0], [0.5, 0.4, 0.7]), (3, True))       # the same at a row whose candidates may change
-        self.assertEqual(self.held([1, 1, 0], [0.5, 0.4, np.nan]), (2, False))
+        for conf in ([0.5, 0.4, np.nan], [0.5, 0.4, -0.01], [0.5, 0.4, 1.01], [np.inf, 0.4, 0.9]):
+            self.assertEqual(self.held([1, 1, 0], conf), (0, False))             # no share of a softmax
+        for conf in ([0.5, np.nan, 0.9], [0.5, 0.4, np.nan], [0.5, -1, 3]):
+            self.assertEqual(self.held([1, 0, 0], conf), (0, False))             # nor at a pick that turned, or after it
+
     def test_an_engine_that_rounds_passes_and_a_wrong_one_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
