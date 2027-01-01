@@ -323,7 +323,7 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 | MMQ prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16154 ± 0.00778 | 90.12 ± 0.36% | 1.15278 ± 0.00797 |
 | Fused int8 v2 prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16188 ± 0.00781 | 90.13 ± 0.37% | 1.15277 ± 0.00797 |
 
-Paired on the same rows, v2 against MMQ is `dKLD +0.00034 ± 0.00028` and `dtop-1 +0.015 ± 0.025` points over all 417 conversations (108 of them identical in every row; of the others 159 lower and 150 higher), and `dKLD -0.0004 ± 0.0020` and `dtop-1 +0.10 ± 0.22` points on the 7 long conversations (3 lower, 4 higher): no measurable difference, all within the 95% interval.
+Paired on the same rows, v2 against MMQ is `dKLD +0.00034 ± 0.00028` and `dtop-1 +0.015 ± 0.025` points over all 417 conversations (108 of them identical in every row; of the others 159 lower and 150 higher), and `dKLD -0.0004 ± 0.0020` and `dtop-1 +0.10 ± 0.22` points on the 7 long conversations (3 lower, 4 higher). Each ± is one standard error. The 95% bootstrap intervals of dKLD are -0.0002 to +0.0009 over all conversations and -0.0046 to +0.0033 on the long ones. Both include zero, so no difference is measurable.
 
 ```sh
 basalt-bench --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-MTP-DFlash2.basalt --quality ref_qwen4_35b_assistant.safetensors \
