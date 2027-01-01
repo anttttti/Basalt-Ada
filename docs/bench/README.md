@@ -6,19 +6,23 @@ Ampere GPUs. It reads two kinds of runs every time it opens; nothing is converte
 - **community-1 runs** from `docs/ampere-community/` (made with `basalt-bench --community`, checked by CI).
   The page reads `docs/ampere-community/index.json`, which `tools/build_ampere_bench_index.py` builds.
 - **Legacy rows** from the older tables in `docs/ampere-benchmarks.md`, measured with their own flags.
-  They carry a **Legacy** badge, hollow dashed dots and striped bars in the charts, and a
+  They carry a **Legacy** badge, grey text, hollow dashed dots and striped bars in the charts, and a
   **Show legacy runs** box turns them off (`?legacy=0` in a link; `showLegacy` in the settings sets the default).
 
 What the page does:
 
 - Filters: GPU, engine, version, model, quant, drafter, contributor, free-text search, and the legacy box. The Version menu
-  groups the releases under their main version: **All v0.12.0**, or one release.
+  groups the releases under their main version: **All v0.12.0**, or one release. The lists are menus in the page's style; a hidden `<select>` under each keeps the value.
+  Arrow keys, Home / End and typing the start of a name move in an open menu.
 - **History** (`?history=`): a re-run of a set-up (same card, model, quant, contributor and host) replaces its run file, and the
   earlier versions come from the file's git history. **Latest run only** (the default), **Latest + previous** (`prev`) or
   **Full history** (`all`). With a main version picked under Version, History counts among that version's releases; one picked
   release shows as it is. Earlier versions are grey rows with hollow dots in the charts, and their details link to the run
   file at the commit that held it. **Compare all N versions of this set-up** in a row's details puts them side by side,
   oldest first (the newest 8 when there are more).
+- The wide table: on a window too narrow for it, the left columns (Compare to Version, as many as fit in 70 % of the width)
+  stay in place while the results scroll sideways, and a sideways bar stays at the bottom of the window while the table is in
+  view. With the mouse over the table, the arrow keys, Page Up / Page Down and Home / End move it without a click.
 - Measures: decode (chat / structured / prose / all three), prefill 16K / 64K (and 23K for legacy rows),
   draft acceptance, loaded size (legacy rows).
 - Charts: the range of each model and quant across all runs (dots coloured by GPU), and the best run per GPU.
@@ -43,10 +47,12 @@ What the page does:
   the benchmark's flags and the row's drafter) and comments: the `model` path to set to your own pack (runs do not
   record the pack file), which settings the run did not record, and the `doctor` and `serve` commands. Checked with
   `basalt doctor --config` on v0.11.0-ampere.4.
-- One page per GPU: `…/bench/?gpu=RTX%203060` shows only that card. The "best per GPU" chart links to these pages.
+- One page per GPU: `…/bench/?gpu=RTX%203060` shows only that card. The "best per GPU" chart links to these pages, and
+  **Clear filters** goes back to all GPUs.
 - The Basalt theme: the page adopts the colours and type of the Basalt web console (`serve/web/app.css`) and
   basaltllm.com: basalt greys, the ember accent, Geist and Geist Mono, mono capital column heads. The console is dark
-  only; the light mode keeps the same family with the deeper ember. The GPU colours of the charts stay the page's own.
+  only; the light mode keeps the same family with the deeper ember. The GPU colours of the charts stay the page's own,
+  with darker shades in the light mode.
 - Light and dark mode; the filters go into the address bar, so a view can be linked.
 
 ## Files

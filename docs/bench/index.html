@@ -52,6 +52,8 @@ window.BENCH = {
 :root { --font-sans: "Geist", "Helvetica Neue", Arial, sans-serif; --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 :root, .light { --bg: #fbfaf8; --panel: #f3f2ef; --line: #e2e0db; --fg: #12161a; --muted: #56616c; --acc: #b8401a; --acc-bg: rgba(184,64,26,.08); --acc-ink: #ffffff;
   --axis: #9aa4ad; --grid: #eceae6; --pop: #ffffff; --shadow: 0 6px 20px rgba(0,0,0,.12); color-scheme: light; }
+:root, .light { --g0: #2f72c9; --g1: #a8690a; --g2: #c2344f; --g3: #23865a; --g4: #7d4fd6; --g5: #167f8f; --g6: #86750f; --g7: #b84a1c; --g8: #4f62d1; --g9: #9a5a2a; } /* the dark hues, dark enough (4:1 or more) for the light background */
+.dark { --g0: #4e9af1; --g1: #f2a93b; --g2: #e8607a; --g3: #4cc38a; --g4: #a983f0; --g5: #46c6d6; --g6: #d9c84a; --g7: #f07c4f; --g8: #8fb3ff; --g9: #c98a5a; }
 .dark { --bg: #090b0d; --panel: #0c0f12; --line: #1a2026; --fg: #e9ecee; --muted: #a7b0b8; --acc: #ff7a3d; --acc-bg: rgba(255,122,61,.12); --acc-ink: #090b0d;
   --axis: #56616c; --grid: #14191e; --pop: #12161a; --shadow: 0 6px 20px rgba(0,0,0,.6); color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -106,9 +108,9 @@ td.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; } /* n
 .chk input { width: 16px; height: 16px; accent-color: var(--acc); margin: 0; }
 .badge { display: inline-block; font-size: 12px; line-height: 1.3; padding: 0 7px; border-radius: 9px; border: 1px solid var(--acc); color: var(--fg); background: var(--acc-bg); }
 .badge.legacy { border: 1px dashed var(--muted); color: var(--muted); background: transparent; }
-tbody tr.hist td, tbody tr.hist .badge { color: var(--muted); } /* an earlier version of a set-up: the branch badge stays, the text is grey */
-/* the Version menu: the releases grouped under their main version, which opens on hover with a mouse and on a tap without one.
-   The hidden select underneath keeps the value. */
+tbody tr.hist td, tbody tr.hist .badge, tbody tr.leg td { color: var(--muted); } /* an earlier version of a set-up or a legacy run: the badge stays, the text is grey */
+/* the filter menus: each list is a button and a menu in the page's own style; the Version menu groups the releases under their
+   main version, which opens on hover with a mouse and on a tap without one. The hidden select underneath keeps the value. */
 .filters .vwrap { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); gap: 3px; position: relative; }
 .vbtn { padding: 5px 26px 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; min-width: 9em; text-align: left; cursor: pointer; position: relative; white-space: nowrap; }
 .vbtn::after { content: ""; position: absolute; right: 9px; top: 50%; width: 6px; height: 6px; border: solid var(--fg); border-width: 0 1.5px 1.5px 0; transform: translateY(-70%) rotate(45deg); }
@@ -117,6 +119,7 @@ tbody tr.hist td, tbody tr.hist .badge { color: var(--muted); } /* an earlier ve
 .vpop button { all: unset; box-sizing: border-box; display: flex; justify-content: space-between; gap: 18px; width: 100%; padding: 5px 10px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
 .vpop button:hover, .vpop button:focus-visible, .vgrp.open > button { background: var(--acc-bg); }
 .vpop button[aria-checked=true] { color: var(--acc); font-weight: 600; }
+.vpop.flat { max-height: min(60vh, 32em); overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--acc) 50%, transparent) transparent; } /* a half-strength accent */ /* a long list scrolls; the grouped Version menu does not (its releases open beside it) */
 .vgrp { position: relative; }
 .vgrp > button::after { content: "›"; color: var(--muted); }
 .vsub { display: none; }
@@ -127,6 +130,17 @@ tbody tr.hist td, tbody tr.hist .badge { color: var(--muted); } /* an earlier ve
   .vgrp.flip > .vsub { left: auto; right: calc(100% - 2px); } /* no room on the right: open to the left */
   .vgrp.in > .vsub { position: static; min-width: 0; border: 0; box-shadow: none; padding: 0 0 0 12px; } /* no room on either side: inside the menu */
 }
+.runs-h { display: flex; flex-wrap: wrap; align-items: baseline; }
+.runs-h .note { margin-left: .3em; }
+.runs-h .hint { margin-left: 1.5em; font: 400 13px/1.4 var(--font-sans); letter-spacing: 0; color: var(--muted); }
+.runs-h .hint b { color: var(--fg); font-weight: 500; }
+#tbl { border-collapse: separate; border-spacing: 0; } /* separate borders move with the frozen cells */
+#tbl .fz { position: sticky; z-index: 1; background: var(--bg); }
+#tbl th.fz { z-index: 3; background: var(--panel); }
+#tbl tbody tr:hover td.fz, #tbl tr.open td.fz { background: linear-gradient(var(--acc-bg), var(--acc-bg)), var(--bg); }
+#tbl .fzl { box-shadow: inset -1px 0 0 var(--line); }
+.hbar { position: fixed; bottom: 0; height: 18px; overflow-x: auto; overflow-y: hidden; z-index: 6; background: var(--panel); border-top: 1px solid var(--line); }
+.hbar > div { height: 1px; }
 .badge.ada { border-color: #d49b2a; background: rgba(212,155,42,.13); } /* coloured ring, text in the text colour as on every badge */
 .light .badge.ada { background: rgba(212,155,42,.12); }
 .badge.blackwell { border-color: #9b7bf0; background: rgba(155,123,240,.15); }
@@ -142,9 +156,11 @@ tbody tr.ref-blackwell td:first-child { box-shadow: inset 3px 0 0 #9b7bf0; }
 .notice ul { margin: 4px 0 0; padding-left: 1.2em; }
 tr.detail td > * { position: sticky; left: 2.5em; max-width: min(110ch, calc(100vw - 7em)); } /* the details stay in view when the table is wider than the window */
 .cmpcard { margin-bottom: 14px; }
+#cmp-wrap.fits { max-height: none; overflow: visible; } /* the whole comparison shows and the run names stay at the top of the window; one too wide for the card scrolls in its box, which keeps the names and the sideways bar in view */
 #cmp { width: auto; min-width: 50%; }
 #cmp th, #cmp td { padding: 5px 12px; vertical-align: top; }
-#cmp thead th { position: sticky; top: 0; padding: 7px 12px; white-space: normal; min-width: 11em; max-width: 22em; }
+#cmp thead th { position: sticky; top: 0; z-index: 3; padding: 7px 12px; white-space: normal; min-width: 11em; max-width: 22em; }
+#cmp thead th:first-child { left: 0; z-index: 4; } /* the empty corner stays over the row labels */
 #cmp thead th .x { margin-top: 5px; padding: 1px 8px; font-size: 12px; }
 #cmp tbody th { position: sticky; left: 0; background: var(--panel); color: var(--muted); font-weight: 400; padding: 5px 12px; border-bottom: 1px solid var(--line); }
 #cmp td { white-space: normal; max-width: 22em; }
@@ -201,19 +217,20 @@ footer { color: var(--muted); font-size: 13px; margin-top: 18px; text-align: cen
     <section class="card">
       <h2 id="gpu-h">Best result per GPU</h2>
       <div class="chart" id="gpus"></div>
-      <p class="note">The best run of each GPU in the selection, with the model that made it. A striped bar is a legacy row. Click a bar for a page with only that GPU.</p>
+      <p class="note">The best run of each GPU in the selection, with the model that made it. A striped bar is a legacy row. Click a bar for a page with only that GPU; <b>Clear filters</b> shows all GPUs again.</p>
     </section>
   </div>
 
   <section class="card cmpcard" id="cmp-card" hidden>
     <h2>Side by side <span class="note" id="cmp-count"></span></h2>
-    <div class="twrap"><table id="cmp"></table></div>
+    <div class="twrap" id="cmp-wrap"><table id="cmp"></table></div>
     <div class="xbar" id="cmp-bar"></div>
   </section>
 
   <section>
-    <h2>All runs <span class="note" id="count"></span> <span class="note" id="grey-note" hidden>Grey rows are earlier versions of a set-up.</span></h2>
-    <div class="twrap"><table id="tbl"><thead><tr></tr></thead><tbody></tbody></table></div>
+    <h2 class="runs-h">All runs <span class="note" id="count"></span><span class="hint" id="grey-note" hidden></span><span class="hint">Move in the table: <b>Shift + mouse wheel</b> or the bar at the bottom of the window goes sideways; with the mouse over the table, <b>← → ↑ ↓</b>, <b>Page Up / Page Down</b> and <b>Home / End</b> move it too (no click needed).</span></h2>
+    <div class="twrap" id="tbl-wrap"><table id="tbl"><thead><tr></tr></thead><tbody></tbody></table></div>
+    <div class="hbar" id="hbar" hidden aria-hidden="true" tabindex="-1"><div></div></div>
     <p class="note">Click a column heading to sort, again to reverse. Click a row (or its ▸ button, also with the keyboard) for its hardware, engine arguments or command, and the run file or source section. Tick <b>Compare</b> on two or more runs to see them side by side above the table.</p>
   </section>
 
@@ -238,7 +255,7 @@ const METRICS = [
 const COLS = [['set', 'Set'], ['gpu_label', 'GPU'], ['power_w', 'Power W', 1], ['model', 'Model'], ['quant', 'Quant'], ['drafter', 'Drafter'], ['engine', 'Engine'], ['version', 'Version'],
   ['loaded_gib', 'Loaded GiB', 1], ['prefill_16k', 'Prefill 16K', 1], ['prefill_64k', 'Prefill 64K', 1], ['dec_chat', 'Decode chat', 1], ['dec_struct', 'Decode struct', 1],
   ['dec_prose', 'Decode prose', 1], ['acc_conv', 'Accept conv %', 1], ['os', 'OS'], ['contributor', 'Contributor'], ['date', 'Date']];
-const COLORS = ['#4e9af1', '#f2a93b', '#e8607a', '#4cc38a', '#a983f0', '#46c6d6', '#d9c84a', '#f07c4f', '#8fb3ff', '#c98a5a'];
+const COLORS = Array.from({ length: 10 }, (_, i) => `var(--g${i})`); // GPU colours from the theme: light mode has darker shades
 const S = { rows: [], f: {}, q: '', metric: METRICS.some((m) => m[0] === URLP.get('metric')) ? URLP.get('metric') : 'dec_chat', sort: { k: 'dec_chat', d: -1 }, open: new Set(), cmp: [], loaded: [],
   legacy: URLP.has('legacy') ? URLP.get('legacy') !== '0' : CFG.showLegacy !== false,
   refs: Object.fromEntries((CFG.references || []).map((r) => [r.key, URLP.get(r.key) === '1'])),
@@ -308,7 +325,7 @@ async function load() {
   const ids = new Map(S.rows.flatMap((r) => [[r.id, r.id], [linkId(r.id), r.id], [linkId(r.pin || r.id), r.id]])); // a link names a run by its pinned id (cmpIds) or its plain one
   S.cmp = [...new Set(rawCmp.map((x) => ids.get(x)).filter(Boolean))].slice(0, CMP_MAX); // a run once, however often the link names it
   init();
-  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => { VM.sig = null; draw(); }); // the Version button's width and the chart gutters are measured from the label text: measure again in the loaded font
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => { MENUS.forEach((m) => { m.sig = null; }); draw(); }); // chart gutters are measured from the label text: measure again in the loaded font
 }
 
 const base = () => S.rows.filter((r) => (S.legacy || !r.legacy) && (!r.ref || S.refs[r.ref]));
@@ -364,7 +381,11 @@ function init() {
       sync(); draw();
     };
   }
-  $('clear').onclick = () => { for (const f of FIELDS) if (!(f === 'gpu_label' && LOCK_GPU)) S.f[f] = ''; S.q = ''; $('q').value = ''; S.versions = $('versions').value = 'latest'; sync(); draw(); };
+  $('clear').onclick = () => {
+    if (LOCK_GPU && URLP.get('gpu')) { // a one-GPU page from a bar: back to all GPUs, keeping the toggles, measure and comparison
+      const p = new URLSearchParams(location.search); p.delete('gpu'); p.delete('history'); for (const f of FIELDS) p.delete(f);
+      location.href = location.pathname + (p.toString() ? '?' + p : ''); return; }
+    for (const f of FIELDS) if (!(f === 'gpu_label' && LOCK_GPU)) S.f[f] = ''; S.q = ''; $('q').value = ''; S.versions = 'latest'; $('versions').value = 'latest'; sync(); draw(); };
   const hr = $('tbl').tHead.rows[0];
   { const th = document.createElement('th'); th.className = 'cb'; th.textContent = 'Compare'; th.style.padding = '7px 9px'; hr.appendChild(th); }
   for (const [k, l, n] of COLS) { const th = document.createElement('th'); if (n) th.className = 'n'; const b = document.createElement('button'); b.type = 'button'; b.textContent = l;
@@ -400,81 +421,107 @@ function options() { // each list shows the values left by the other filters
   }
 }
 
-// ---- the Version menu: a button and a menu that groups the releases under their main version ("All v0.12.0" first), newest first.
-// The select stays, hidden, and keeps the value: a pick sets it and fires its change event, as picking in the list itself would.
+// ---- the filter menus: every filter list becomes a button and a menu in the page's style (rounded, accent ring, accent hover).
+// The select stays, hidden, and keeps the value: a pick sets it and fires its change event, so the filters work as before.
+// The Version menu groups the releases under their main version ("All v0.12.0" first), newest first.
 const vLabel = (v) => (!v ? 'All' : v.startsWith('major:') ? 'All v' + v.slice(6) : v);
 const vDesc = (a, b) => String(b).replace(/^v/, '').localeCompare(String(a).replace(/^v/, ''), undefined, { numeric: true });
-const hovers = () => matchMedia('(hover: hover) and (pointer: fine)').matches;
-const VM = { sel: $('f-version'), sig: null };
-{
-  const { sel } = VM, lab = sel.closest('label'), wrap = document.createElement('div'), name = document.createElement('span');
-  const btn = document.createElement('button'), pop = document.createElement('div');
-  wrap.className = 'vwrap'; name.id = 'f-version-lab'; name.textContent = 'Version';
-  btn.type = 'button'; btn.className = 'vbtn'; btn.id = 'f-version-btn';
-  btn.setAttribute('aria-haspopup', 'menu'); btn.setAttribute('aria-expanded', 'false'); btn.setAttribute('aria-labelledby', 'f-version-lab f-version-btn');
-  pop.className = 'vpop'; pop.setAttribute('role', 'menu'); pop.setAttribute('aria-labelledby', 'f-version-lab'); pop.hidden = true;
-  sel.hidden = true; lab.replaceWith(wrap); wrap.append(name, sel, btn, pop); Object.assign(VM, { wrap, btn, pop });
-  btn.onclick = () => menuOpen(pop.hidden);
-  btn.onkeydown = (e) => { if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); menuOpen(true, true); }
-    else if (e.key === 'Escape' && !pop.hidden) { e.preventDefault(); menuOpen(false); } };
+const MENUS = [];
+function menuFor(sel) {
+  const lab = sel.closest('label'), wrap = document.createElement('div'), name = document.createElement('span');
+  wrap.className = 'vwrap'; if (lab.id) wrap.id = lab.id; if (lab.title) wrap.title = lab.title;
+  name.id = sel.id + '-lab'; name.textContent = [...lab.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
+  const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'vbtn'; btn.id = sel.id + '-btn'; btn.disabled = true; // until menuRender fills it
+  btn.setAttribute('aria-haspopup', 'menu'); btn.setAttribute('aria-expanded', 'false'); btn.setAttribute('aria-labelledby', name.id + ' ' + btn.id);
+  const pop = document.createElement('div'); pop.className = 'vpop' + (sel.id === 'f-version' ? '' : ' flat'); pop.setAttribute('role', 'menu'); pop.setAttribute('aria-labelledby', name.id); pop.hidden = true;
+  sel.hidden = true; sel.setAttribute('aria-hidden', 'true'); sel.tabIndex = -1;
+  lab.replaceWith(wrap); wrap.append(name, sel, btn, pop);
+  const m = { sel, wrap, btn, pop }; MENUS.push(m);
+  btn.onclick = () => menuOpen(m, pop.hidden, false);
+  btn.onkeydown = (e) => { if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); menuOpen(m, true, true); }
+    else if (e.key === 'Escape' && !pop.hidden) { e.preventDefault(); menuOpen(m, false); }
+    else if (!pop.hidden) menuJump(m, e); };
   pop.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.classList.contains('vhead')) { menuGroup(b.parentElement); return; } // a tap (or click) opens or closes a main version's releases
-    sel.value = b.dataset.v; menuOpen(false); btn.focus(); sel.dispatchEvent(new Event('change'));
+    const changed = sel.value !== b.dataset.v; sel.value = b.dataset.v; menuOpen(m, false); btn.focus(); if (changed) sel.dispatchEvent(new Event('change')); // like a native list: the same choice again changes nothing
   });
   pop.addEventListener('keydown', (e) => {
-    const vis = [...pop.querySelectorAll('button')].filter((x) => x.offsetParent !== null), b = document.activeElement, i = vis.indexOf(b);
+    const vis = [...pop.querySelectorAll('button')].filter((x) => x.offsetParent !== null), i = vis.indexOf(document.activeElement), b = document.activeElement;
+    if (menuJump(m, e)) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = vis[(i + (e.key === 'ArrowDown' ? 1 : -1) + vis.length) % vis.length]; if (n) n.focus(); }
     else if (e.key === 'ArrowRight' && b.classList.contains('vhead')) { e.preventDefault(); menuGroup(b.parentElement, true); b.nextSibling.querySelector('button').focus(); }
     else if (e.key === 'ArrowLeft' && b.closest('.vsub')) { e.preventDefault(); const g = b.closest('.vgrp'); menuGroup(g, false); g.firstChild.focus(); }
-    else if (e.key === 'Escape') { e.preventDefault(); menuOpen(false); btn.focus(); }
-    else if (e.key === 'Tab') menuOpen(false);
+    else if (e.key === 'Escape') { e.preventDefault(); menuOpen(m, false); btn.focus(); }
+    else if (e.key === 'Tab') menuOpen(m, false);
   });
-  document.addEventListener('pointerdown', (e) => { if (!pop.hidden && !wrap.contains(e.target)) menuOpen(false); });
+  return m;
 }
-function menuRender() { // the menu from the select's current options
-  const { sel, btn, pop } = VM, cur = sel.value, vals = [...sel.options].map((o) => o.value);
-  const sig = JSON.stringify([cur, vals]); if (sig === VM.sig) return; VM.sig = sig; // unchanged: keep the menu, so a redraw never takes the focus out of an open one
-  const cs = getComputedStyle(btn), ctx = document.createElement('canvas').getContext('2d'); ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-  btn.style.minWidth = Math.ceil(Math.max(0, ...vals.map((v) => ctx.measureText(vLabel(v)).width)) + 36) + 'px'; // as wide as the longest choice, as a select is
-  const item = (v) => { const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', String(v === cur));
-    b.dataset.v = v; b.textContent = vLabel(v); return b; };
-  const rel = vals.filter((v) => v && !v.startsWith('major:')), parts = [item('')];
-  for (const mj of [...new Set(vals.map(fieldMajor).filter(Boolean))].sort(vDesc)) {
-    const g = document.createElement('div'), head = document.createElement('button'), sub = document.createElement('div');
-    g.className = 'vgrp'; head.type = 'button'; head.className = 'vhead'; head.textContent = 'v' + mj;
-    head.setAttribute('role', 'menuitem'); head.setAttribute('aria-haspopup', 'menu'); head.setAttribute('aria-expanded', 'false');
-    if (fieldMajor(cur) === mj) head.style.color = 'var(--acc)';
-    sub.className = 'vsub'; sub.setAttribute('role', 'menu'); sub.setAttribute('aria-label', 'v' + mj);
-    sub.append(item('major:' + mj), ...rel.filter((v) => majorOf(v) === mj).sort(vDesc).map(item));
+function menuJump(m, e) { // as in a native list: Home and End, and typing goes to the next choice that starts with it (letters typed within a second belong together)
+  if (e.ctrlKey || e.altKey || e.metaKey) return false;
+  const vis = [...m.pop.querySelectorAll('button')].filter((x) => x.offsetParent !== null), i = vis.indexOf(document.activeElement);
+  const go = (b) => { e.preventDefault(); if (b) b.focus(); return true; };
+  if (e.key === 'Home') return go(vis[0]);
+  if (e.key === 'End') return go(vis.at(-1));
+  const typing = m.typed && e.timeStamp - m.typedAt < 1000;
+  if (e.key.length !== 1 || e.key === ' ' && !typing) return false; // Space picks the choice, unless it is part of a name being typed
+  m.typed = (typing ? m.typed : '') + e.key.toLowerCase(); m.typedAt = e.timeStamp;
+  const same = [...m.typed].every((x) => x === m.typed[0]), find = same ? m.typed[0] : m.typed, from = same ? i + 1 : Math.max(i, 0); // the same letter again: the next one
+  return go([...vis.slice(from), ...vis.slice(0, from)].find((b) => b.textContent.toLowerCase().startsWith(find)));
+}
+let measureCtx = null;
+function menuWidth(m, texts) { // as wide as the longest choice, as a select is, so the filters do not jump when a value changes
+  measureCtx = measureCtx || document.createElement('canvas').getContext('2d'); measureCtx.font = (() => { const cs = getComputedStyle(m.btn); return cs.font || `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`; })();
+  m.btn.style.minWidth = Math.ceil(Math.max(0, ...texts.map((t) => measureCtx.measureText(t).width)) + 36) + 'px';
+}
+function menuRender(m) { // the menu from the select's current options
+  const { sel, btn, pop } = m, cur = sel.value, opts = [...sel.options];
+  const sig = cur + '\u0002' + opts.map((o) => o.value + '\u0001' + o.text).join('\u0002'); if (sig === m.sig) return; m.sig = sig; btn.disabled = false; // unchanged: keep the menu as it is, so a redraw never takes the focus out of an open menu
+  menuWidth(m, sel.id === 'f-version' ? opts.map((o) => vLabel(o.value)) : opts.map((o) => o.text));
+  const item = (v, text) => { const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', String(v === cur));
+    b.dataset.v = v; b.textContent = text; return b; };
+  if (sel.id !== 'f-version') {
+    pop.replaceChildren(...opts.map((o) => item(o.value, o.text)));
+    btn.textContent = (opts.find((o) => o.value === cur) || opts[0] || { text: '' }).text; return;
+  }
+  const rel = opts.map((o) => o.value).filter((v) => v && !v.startsWith('major:')), parts = [item('', 'All')];
+  for (const mj of [...new Set(opts.map((o) => fieldMajor(o.value)).filter(Boolean))].sort(vDesc)) {
+    const g = document.createElement('div'); g.className = 'vgrp';
+    const head = document.createElement('button'); head.type = 'button'; head.className = 'vhead'; head.textContent = 'v' + mj; head.setAttribute('role', 'menuitem'); head.setAttribute('aria-haspopup', 'menu'); head.setAttribute('aria-expanded', 'false');
+    if (cur && majorOf(cur) === mj || cur === 'major:' + mj) head.style.color = 'var(--acc)';
+    const sub = document.createElement('div'); sub.className = 'vsub'; sub.setAttribute('role', 'menu'); sub.setAttribute('aria-label', 'v' + mj);
+    sub.append(item('major:' + mj, 'All v' + mj), ...rel.filter((v) => majorOf(v) === mj).sort(vDesc).map((v) => item(v, v)));
     g.append(head, sub); parts.push(g);
-    g.addEventListener('mouseenter', () => { if (!hovers()) return; // hover opens it through CSS: close any group a click or key left open
-      pop.querySelectorAll('.vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); }); head.setAttribute('aria-expanded', 'true'); placeSub(g); });
+    g.addEventListener('mouseenter', () => { if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return; // hover opens it through CSS: close any group a click or key left open
+      g.parentElement.querySelectorAll(':scope > .vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); }); head.setAttribute('aria-expanded', 'true'); placeSub(g); });
     g.addEventListener('mouseleave', () => head.setAttribute('aria-expanded', String(g.classList.contains('open'))));
   }
-  parts.push(...rel.filter((v) => !majorOf(v)).map(item)); // versions without a number of that form (a llama.cpp build)
-  pop.replaceChildren(...parts); btn.textContent = vLabel(cur);
+  parts.push(...rel.filter((v) => !majorOf(v)).map((v) => item(v, v))); // a version without a number of that form (a llama.cpp build)
+  pop.replaceChildren(...parts);
+  btn.textContent = vLabel(cur);
 }
-function menuOpen(open, focusCurrent) {
-  const { btn, pop } = VM; pop.hidden = !open; btn.setAttribute('aria-expanded', String(open));
-  if (!open) pop.querySelectorAll('.vgrp.open').forEach((g) => menuGroup(g, false));
-  else if (focusCurrent) { // the current choice, inside its main version's releases when it is one of them
-    const c = pop.querySelector('button[aria-checked=true]'); if (c && c.closest('.vsub')) menuGroup(c.closest('.vgrp'), true);
-    (c || pop.querySelector('button')).focus(); }
+function menuOpen(m, open, focusFirst) {
+  if (open) for (const o of MENUS) if (o !== m && !o.pop.hidden) menuOpen(o, false); // one menu open at a time
+  m.typed = ''; m.pop.hidden = !open; m.btn.setAttribute('aria-expanded', String(open)); m.pop.style.left = '';
+  if (open) { const r = m.pop.getBoundingClientRect(), past = r.right - (document.documentElement.clientWidth - 8); if (past > 0) m.pop.style.left = -Math.min(past, Math.max(0, r.left - 8)) + 'px'; } // a menu past the right edge moves left
+  if (!open) m.pop.querySelectorAll('.vgrp.open').forEach((g) => menuGroup(g, false));
+  else if (focusFirst) { // the current choice, inside its main version's releases when it is one of them
+    const c = m.pop.querySelector('button[aria-checked=true]'); if (c && c.closest('.vsub')) menuGroup(c.closest('.vgrp'), true);
+    (c || m.pop.querySelector('button')).focus(); }
 }
-function menuGroup(g, open = !g.classList.contains('open')) {
-  if (open) VM.pop.querySelectorAll('.vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); });
-  g.classList.toggle('open', open); g.firstChild.setAttribute('aria-expanded', String(open)); if (open) placeSub(g);
-}
-function placeSub(g) { // the releases open to the right; to the left when the window ends first; inside the menu when neither side has room
-  const s = g.lastElementChild, box = () => s.getBoundingClientRect(); g.classList.remove('flip', 'in');
-  if (getComputedStyle(s).position !== 'absolute' || box().right <= innerWidth - 8) return;
-  g.classList.add('flip'); if (box().left < 8) { g.classList.remove('flip'); g.classList.add('in'); }
-}
+function placeSub(g) { // a flyout opens to the right; to the left when the window ends first; inside the menu when neither side has room
+  const s = g.lastElementChild; g.classList.remove('flip', 'in'); if (getComputedStyle(s).position !== 'absolute') return;
+  if (s.getBoundingClientRect().right > innerWidth - 8) { g.classList.add('flip'); if (s.getBoundingClientRect().left < 8) { g.classList.remove('flip'); g.classList.add('in'); } } }
+function menuGroup(g, open) { open = open ?? !g.classList.contains('open');
+  if (open) g.parentElement.querySelectorAll(':scope > .vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); });
+  g.classList.toggle('open', open); g.firstChild.setAttribute('aria-expanded', String(open)); if (open) placeSub(g); }
+document.querySelectorAll('.filters select').forEach(menuFor);
+document.addEventListener('pointerdown', (e) => { for (const m of MENUS) if (!m.pop.hidden && !m.wrap.contains(e.target)) menuOpen(m, false); });
+const menusRender = () => MENUS.forEach(menuRender);
 
 function draw() {
   if (!S.rows.length && !S.loaded.length) return;
-  options(); menuRender();
+  options(); menusRender();
   const rows = filtered(), m = METRICS.find((x) => x[0] === S.metric), gpus = [...new Set(rows.map((r) => r.gpu_label))];
   const nc = rows.filter((r) => !r.legacy && !r.ref && !r.hist).length, nl = rows.filter((r) => r.legacy).length, nh = rows.filter((r) => r.hist).length;
   const na = rows.filter((r) => r.ref === 'ada').length, nb = rows.filter((r) => r.ref === 'blackwell').length, P = pool().length;
@@ -488,7 +535,6 @@ function draw() {
       + (refParts.length ? `, plus ${refParts.join(' and ')}` : '')
       + '. Pick a measure, filter, or tick Compare on any rows to see them side by side.'
     : 'No benchmark rows could be read. Check the source addresses in the page settings.';
-  if (LOCK_GPU && URLP.get('gpu')) { const a = document.createElement('a'); a.href = location.pathname; a.textContent = 'Show all GPUs'; $('lede').append(' ', a); }
   $('range-h').textContent = `${m[1]}: range per model and quant`;
   $('gpu-h').textContent = `${m[1]}: best per GPU`;
   const mk = (kind) => {
@@ -522,7 +568,7 @@ function rangeChart(el, rows, m) {
     .sort((a, b) => (hi ? b.best - a.best : a.best - b.best));
   if (!groups.length) { const s = d3.select(el).append('svg').attr('height', 30); s.append('text').attr('y', 20).attr('class', 'muted').text('No runs with this measure in the selection.'); return; }
   const W = el.clientWidth || 700, rh = 28, H = groups.length * rh + 30;
-  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'img').attr('aria-label', `${m[1]} range per model and quant`);
+  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'group').attr('aria-label', `${m[1]} range per model and quant`); // a group: an image would hide its row buttons
   const end = (g) => (g.min === g.max ? fmt(g.best) : `${fmt(g.min)} – ${fmt(g.max)}`) + ` · best ${g.br.gpu_label}${g.br.drafter ? ' · ' + g.br.drafter : ''}${g.br.legacy ? ' (legacy)' : g.br.hist ? ` (${g.br.version})` : ''}`;
   const lw = Math.min(textW(svg, groups.map((g) => `${g.key} (${g.rs.length})`)) + 14, W * 0.4);
   const er = Math.min(textW(svg, groups.map(end)) + 16, W * 0.38);
@@ -557,10 +603,10 @@ function gpuBars(el, rows, m) {
     .sort((a, b) => (hi ? b[k] - a[k] : a[k] - b[k]));
   if (!best.length) return;
   const W = el.clientWidth || 500, bh = 30, H = best.length * bh + 6;
-  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'img').attr('aria-label', `${m[1]}: best per GPU`);
+  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'group').attr('aria-label', `${m[1]}: best per GPU`); // a group: an image would hide its GPU links
   const end = (r) => `${fmt(r[k])} · ${r.key}${r.drafter ? ' · ' + r.drafter : ''}${r.legacy ? ' (legacy)' : r.ref === 'ada' ? ' (Basalt-Ada)' : r.ref === 'blackwell' ? ' (Blackwell)' : r.hist ? ` (${r.version})` : ''}`;
   const defs = svg.append('defs');
-  for (const r of best.filter((x) => x.legacy)) { const id = 'hatch-' + gpuColor(r.gpu_label).slice(1);
+  for (const r of best.filter((x) => x.legacy)) { const id = 'hatch-' + gpuColor(r.gpu_label).replace(/\W/g, '');
     if (!defs.select('#' + id).empty()) continue;
     const p = defs.append('pattern').attr('id', id).attr('width', 6).attr('height', 6).attr('patternUnits', 'userSpaceOnUse').attr('patternTransform', 'rotate(45)');
     p.append('rect').attr('width', 6).attr('height', 6).style('fill', gpuColor(r.gpu_label)).style('opacity', 0.25);
@@ -572,7 +618,7 @@ function gpuBars(el, rows, m) {
     .on('click', (ev, r) => gpuPage(r.gpu_label)).on('keydown', (ev, r) => { if (ev.key === 'Enter') gpuPage(r.gpu_label); });
   g.append('rect').attr('class', 'hl').attr('width', W).attr('height', bh).attr('fill', 'transparent').attr('rx', 4);
   g.append('text').attr('x', lw - 8).attr('y', bh / 2 + 4).attr('text-anchor', 'end').text((r) => r.gpu_label);
-  g.append('rect').attr('x', lw).attr('y', 6).attr('height', bh - 12).attr('rx', 3).attr('width', (r) => Math.max(1, x(r[k]) - lw)).style('fill', (r) => (r.legacy ? `url(#hatch-${gpuColor(r.gpu_label).slice(1)})` : gpuColor(r.gpu_label)))
+  g.append('rect').attr('x', lw).attr('y', 6).attr('height', bh - 12).attr('rx', 3).attr('width', (r) => Math.max(1, x(r[k]) - lw)).style('fill', (r) => (r.legacy ? `url(#hatch-${gpuColor(r.gpu_label).replace(/\W/g, '')})` : gpuColor(r.gpu_label))).style('fill-opacity', 0.5)
     .style('stroke', (r) => (r.legacy ? gpuColor(r.gpu_label) : null)).style('stroke-dasharray', (r) => (r.legacy ? '3 2' : null));
   g.append('text').attr('x', (r) => x(r[k]) + 6).attr('y', bh / 2 + 4).attr('class', 'muted').text(end);
 }
@@ -788,6 +834,8 @@ function drawCompare() {
         const b = row.v[0]; if (i > 0 && b !== null && b !== 0) { const s = document.createElement('span'); s.className = 'd'; s.textContent = pct(v, b); td.appendChild(s); } }
       else if (row.kind === 'code' && v) td.innerHTML = `<code>${esc(v)}</code>`; else td.textContent = v || '–'; });
   }
+  $('cmp-wrap').classList.add('fits'); // measured without the box's own scroll bar
+  $('cmp-wrap').classList.toggle('fits', t.offsetWidth <= $('cmp-wrap').clientWidth);
   const bar = $('cmp-bar'); bar.replaceChildren();
   const cp = document.createElement('button'); cp.type = 'button'; cp.className = 'btn'; cp.textContent = 'Copy as Markdown table';
   const cl = document.createElement('button'); cl.type = 'button'; cl.className = 'btn'; cl.textContent = 'Clear comparison';
@@ -822,7 +870,8 @@ function drawTable(rows) {
   rows = rows.slice().sort((a, b) => (nul(a[k]) ? 1 : nul(b[k]) ? -1 : (typeof a[k] === 'number' ? (a[k] - b[k]) : sortKey(k, a[k]).localeCompare(sortKey(k, b[k]), undefined, { numeric: true })) * d));
   for (const th of $('tbl').tHead.rows[0].cells) th.setAttribute('aria-sort', th.dataset.k === k ? (d > 0 ? 'ascending' : 'descending') : 'none');
   $('count').textContent = `(${rows.length})`;
-  $('grey-note').hidden = !rows.some((r) => r.hist);
+  { const what = [rows.some((r) => r.hist) && 'earlier versions of a set-up', rows.some((r) => r.legacy) && 'legacy runs'].filter(Boolean); // what the grey rows in view are
+    $('grey-note').hidden = !what.length; $('grey-note').textContent = `Grey rows are ${what.join(' and ')}.`; }
   for (const r of rows) {
     const tr = tb.insertRow(); tr.className = (S.open.has(r.id) ? 'open' : '') + (r.legacy ? ' leg' : r.ref ? ' ref-' + r.ref : '') + (r.hist ? ' hist' : '');
     { const td = tr.insertCell(); td.className = 'cb'; const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = S.cmp.includes(r.id);
@@ -834,7 +883,7 @@ function drawTable(rows) {
         ob.setAttribute('aria-expanded', String(S.open.has(r.id))); ob.setAttribute('aria-label', `Details of ${r.model} ${r.quant} on ${r.gpu_label}${r.date ? ', ' + r.date : ''}`);
         ob.onclick = (e) => { e.stopPropagation(); toggleOpen(r.id, true); }; td.append(ob, ' '); td.insertAdjacentHTML('beforeend', `<span class="${badgeClass(r)}">${esc(r.set)}</span>`); }
       else td.textContent = fmt(c === 'version' ? (r.version || (r.commit ? 'commit ' + r.commit : '')) : r[c]);
-      if (n) td.className = 'n'; if (c === 'gpu_label') td.style.boxShadow = `inset 3px 0 0 ${gpuColor(r.gpu_label)}`; }
+      if (n) td.className = 'n'; if (c === 'gpu_label') { td.dataset.shadow = `inset 3px 0 0 ${gpuColor(r.gpu_label)}`; td.style.boxShadow = td.dataset.shadow; } }
     tr.onclick = () => toggleOpen(r.id, false);
     if (S.open.has(r.id)) {
       const dr = tb.insertRow(); dr.className = 'detail'; const td = dr.insertCell(); td.colSpan = COLS.length + 1;
@@ -871,6 +920,71 @@ function drawTable(rows) {
         bar.appendChild(vb); }
     }
   }
+  freeze(); hbarUpdate();
+}
+// ---- moving in the wide table
+// Frozen columns: Compare, Set, GPU, Power, Model, Quant, Drafter, Engine and Version stay in place while the results
+// scroll sideways; fewer of them on a narrow window, so at least 30 % of the table's width is left for the results.
+// None when the table fits.
+const FREEZE = [9, 8, 7, 6, 5, 3, 2];
+function freeze() {
+  const w = $('tbl-wrap'), t = $('tbl'), hr = t.tHead.rows[0];
+  for (const c of t.querySelectorAll('.fz')) { c.classList.remove('fz', 'fzl'); c.style.left = ''; }
+  for (const b of hr.querySelectorAll('button')) b.style.scrollMarginLeft = '';
+  for (const c of t.querySelectorAll('td[data-shadow]')) c.style.boxShadow = c.dataset.shadow;
+  if (w.scrollWidth <= w.clientWidth + 1) return;
+  const box = [...hr.cells].map((c) => c.getBoundingClientRect()); // with fractions: rounded positions leave slits between the frozen cells
+  const lefts = box.map((c) => c.left - box[0].left), widths = box.map((c) => c.width);
+  const n = FREEZE.find((k) => lefts[k - 1] + widths[k - 1] <= w.clientWidth * 0.7) || 0;
+  if (!n) return;
+  for (const c of [...hr.cells].slice(n)) { const b = c.querySelector('button'); if (b) b.style.scrollMarginLeft = lefts[n - 1] + widths[n - 1] + 'px'; } // a heading reached with Tab stops beside the frozen columns, not under them
+  for (const row of [hr, ...t.tBodies[0].rows]) {
+    if (row.classList.contains('detail')) continue;
+    for (let i = 0; i < n && i < row.cells.length; i++) {
+      const c = row.cells[i]; c.classList.add('fz'); c.style.left = lefts[i] + 'px';
+      if (i === n - 1) { c.classList.add('fzl'); if (c.dataset.shadow) c.style.boxShadow = c.dataset.shadow + ', inset -1px 0 0 var(--line)'; }
+    }
+  }
+}
+// A sideways bar at the bottom of the window while the table is on screen and its own bar is below the window's edge.
+// Not where scroll bars take no room (touch screens): it would be an empty strip.
+const scrollSet = new Map(); // the position one of the two gave the other: its scroll event comes a frame later and must not pull the one in motion back
+function follow(from, to) { if (Math.abs(to.scrollLeft - from.scrollLeft) > 1) { to.scrollLeft = from.scrollLeft; scrollSet.set(to, to.scrollLeft); } }
+function ownScroll(el) { const own = scrollSet.get(el) === el.scrollLeft; scrollSet.delete(el); return own; }
+function hbarUpdate() {
+  const w = $('tbl-wrap'), b = $('hbar'), r = w.getBoundingClientRect();
+  const show = w.scrollWidth > w.clientWidth + 1 && w.offsetHeight - w.clientHeight > 2 && r.top < innerHeight - 60 && r.bottom > innerHeight;
+  b.hidden = !show; if (!show) return;
+  b.style.left = r.left + 'px'; b.style.width = w.clientWidth + 'px'; b.firstChild.style.width = w.scrollWidth + 'px';
+  follow(w, b);
+}
+{
+  const w = $('tbl-wrap'), b = $('hbar');
+  w.addEventListener('scroll', () => { if (!ownScroll(w) && !b.hidden) follow(w, b); }, { passive: true });
+  b.addEventListener('scroll', () => { if (!ownScroll(b)) follow(b, w); }, { passive: true });
+  addEventListener('scroll', hbarUpdate, { passive: true });
+  // The browser leaves a partly covered heading where it is: move the table sideways until it shows. Not when the window gets the focus back, which repeats the event.
+  let shown = null;
+  w.addEventListener('focusin', (e) => { const h = e.target; if (h === shown) return; shown = h; if (!h.matches('thead :focus-visible')) return;
+    const a = h.getBoundingClientRect(), r = w.getBoundingClientRect(), under = r.left + (parseFloat(h.style.scrollMarginLeft) || 0) - a.left, past = a.right - r.left - w.clientWidth;
+    if (under > 0) w.scrollLeft -= Math.ceil(under) + 1; else if (past > 0) w.scrollLeft += Math.ceil(past) + 1; });
+  w.addEventListener('focusout', () => { if (document.hasFocus()) shown = null; });
+  // Keys move the table while the mouse is over it, with no click (a click opens a row): arrows, Page Up / Down, Home / End.
+  // Up and down hand over to the page at the table's top and end, so the page still scrolls on.
+  let over = false;
+  w.addEventListener('pointerenter', () => { over = true; }); w.addEventListener('pointerleave', () => { over = false; });
+  addEventListener('keydown', (e) => {
+    if (!over || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+    if (e.target.closest && e.target.closest('select, textarea, input:not([type=checkbox]), [contenteditable], .vpop')) return;
+    const page = Math.max(40, w.clientHeight - 80), maxX = w.scrollWidth - w.clientWidth;
+    const dx = { ArrowLeft: -120, ArrowRight: 120 }[e.key], dy = { ArrowUp: -40, ArrowDown: 40, PageUp: -page, PageDown: page }[e.key];
+    if (e.key === 'Home' || e.key === 'End') { if (maxX <= 0) return; w.scrollLeft = e.key === 'Home' ? 0 : maxX; e.preventDefault(); return; }
+    if (dx !== undefined) { if (maxX <= 0) return; w.scrollBy({ left: dx }); e.preventDefault(); return; }
+    if (dy !== undefined) {
+      const can = dy < 0 ? w.scrollTop > 0 : w.scrollTop + w.clientHeight < w.scrollHeight - 1;
+      if (can) { w.scrollBy({ top: dy }); e.preventDefault(); }
+    }
+  });
 }
 // A click redraws or leaves the chart before the dot under the mouse can say "mouse left": hide tooltips on every click and on scroll.
 for (const ev of ['click', 'scroll']) addEventListener(ev, () => document.querySelectorAll('.tip').forEach((t) => { t.hidden = true; }), true);
