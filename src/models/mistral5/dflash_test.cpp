@@ -48,8 +48,8 @@ constexpr int kSkipCode = 77;
 // A ring cell a commit wrote (keys of unit RMS a head times k_norm, values of the same order): one product past the taps.
 constexpr double kCellTol = 2e-2;
 // A block's keys in its last layer (unit RMS, up to 5) and its drafts' chances (shares in 0 .. 1), a layer's roundings
-// behind them: up to 2e-2 and 1.2e-2 as measured, where a window a row wider, a row that misses itself or a convolution
-// without its second tap moves the keys by 0.2 or more and the chances by 0.25 or more.
+// behind them. Well above what those roundings move, and below what a window a row wider, a row that misses itself or a
+// convolution without its second tap does.
 constexpr double kKeyTol = 5e-2, kConfTol = 5e-2;
 // Two head rows whose logits are this close can change places by those roundings: at the cut after a row's last candidate
 // the card may score the first token left out in its place, which moves every share of the row.
@@ -543,6 +543,31 @@ void test_commit_pieces() {
            (long long) r.cells(), (long long) from, dc, kCellTol);
 }
 
+// A commit that fails may have written some of its cells: the rings of every session in it hold nothing then, no block
+// starts on them, and the same commit run again brings its own rows and none from before it.
+void test_failed_commit() {
+    Rig r(false, false, 2);
+    const Taps t = make_taps(r.net, 40, 12);
+    DflashState st[2] = {r.open(), r.open()};
+    for (DflashState& x : st) commit(r, x, t, 0, 20, 0);
+    const DflashCommit c[2] = {{&st[0], 30, 5, 20}, {&st[1], 20, 5, 20}};   // apart in the taps: they are gathered first
+    cudaMemset(nullptr, 0, 4);   // leaves an error, as a launch that failed does
+    const bool ran = r.df.commit_batch(c, 2, t.dev, r.s, r.err);
+    for (DflashState& x : st)
+        expect(!ran && x.from == x.end && run_draft(r, x, 5, 25, 15).pending == 0,
+               "a commit that fails (%s): the rings hold %lld .. %lld, and no block starts", r.err.c_str(), (long long) x.from, (long long) x.end);
+    expect(r.df.commit_batch(c, 2, t.dev, r.s, r.err), "the commit run again (%s)", r.err.c_str());
+    for (int i = 0; i < 2; ++i) {
+        DflashState clean = r.open();
+        clean.reset(20);
+        commit(r, clean, t, c[i].row0, 5, 20);
+        const bool held = st[i].from == 20 && st[i].end == 25;
+        const Got again = run_draft(r, st[i], 5, 25, 15), alone = run_draft(r, clean, 5, 25, 15);
+        expect(held && again.pending == 15 && again.ids == alone.ids && again.conf == alone.conf,
+               "the commit run again: session %d's rings hold its rows alone, and its block is that of rings that never held others", i);
+    }
+}
+
 // A gap leaves the rows before it out of the block's reach though they sit inside its window; a step back keeps them.
 void test_gap_and_step_back() {
     Rig r(false, false);
@@ -892,6 +917,7 @@ int main() {
     test_work_bytes(1, 16);
     test_work_bytes(8, 128);
     test_commit_pieces();
+    test_failed_commit();
     test_gap_and_step_back();
     test_draft();
     test_window_edge();

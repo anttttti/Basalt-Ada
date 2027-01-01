@@ -495,6 +495,10 @@ bool Dflash::commit_batch(const DflashCommit* c, int count, const uint16_t* taps
         if (c[i].rows <= 0) continue;
         DflashState& st = *c[i].st;
         const int64_t pos = c[i].pos, end = pos + c[i].rows;
+        if (!ok) {   // some cells may have taken their new rows, others not: none of them count as held
+            st.reset(pos);
+            continue;
+        }
         // a gap, or a step back below what the rings hold: nothing before pos is theirs; a row at p took the cell of p - cells
         if (pos > st.end || pos < st.from) st.from = pos;
         st.from = std::max(st.from, end - d_.ring_cells());
