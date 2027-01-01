@@ -65,7 +65,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   layer of its own, the same head; it chains up to three drafts. A pack with a `dflash2` section drafts with that DFlash 2
   block drafter instead on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft head,
   the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
-  (10 MiB). Tensor mode keeps the MTP block.
+  (10 MiB). A saved state carries them, so a conversation read back from the cache drafts on as before. Tensor mode keeps
+  the MTP block.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
