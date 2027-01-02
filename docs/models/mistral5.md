@@ -85,11 +85,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
   card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: so the first read of up to 2,048 rows is tried as one,
-  once the pool has computed anything, which the first reply after a start sees to. A length the estimate refuses is tried again now
-  and then. The choices, the rows and the pool's results need about 160 MiB of
-  RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
-  its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
-  that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
+  once the pool has computed anything, which the first reply after a start sees to. Where both ways have read about that length, not far
+  apart in the conversation, and the pass took less time, the read is a pass. A length refused is tried again now and then. The choices,
+  the rows and the pool's results need about 160 MiB of RAM, which the start takes once from what the experts leave above the reserve, and
+  `--gpu-plan` counts there. No expert gives up its place for it: with less left the log says so and every read copies the off-card
+  experts in. So does every read of a start that held all experts on the card, also when the KV later takes some of their places, and of a
+  card that shares the host's memory.
   A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
   that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
   log gives the reason whenever they do.

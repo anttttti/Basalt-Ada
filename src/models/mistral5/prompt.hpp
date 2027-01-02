@@ -182,6 +182,8 @@ public:
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
     void judge_routed() { judged_rows_ = -1; }
+    /// The position the next begin()'s rows start at: WayTimes compares by it.
+    void stands_at(int64_t pos) { pos_ = pos; }
     /// The start's last step, after every buffer it cannot do without: the routed reads' host room. It stays, as the experts in RAM do,
     /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
     bool start_routed(std::string& err);
@@ -395,11 +397,13 @@ private:
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
-    bool pass_timed_ = false;                       // whether the first is recorded,
+    bool pass_timed_ = false, timed_routed_ = false;   // whether the first is recorded, and around a routed read's,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    int64_t pos_ = 0, timed_pos_ = 0;               // where the next read stands in the conversation, and where that one did
     double pass_copy_ms_ = 0;                       // the link's time an expert in a pass (copy_ms_ is a routed read's), from page-locked memory,
     cudaEvent_t pass_link_ev_[2] = {nullptr, nullptr};   // around the copies of one of its layers,
     int pass_link_timed_ = 0, pass_staged_ = 0;     // so many of them, and those of the last pass that was timed
+    WayTimes ways_;
     RoutedChoices choices_;
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;
