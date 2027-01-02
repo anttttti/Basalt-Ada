@@ -1,5 +1,6 @@
 // tests/kernels/moe_stq_test.cpp - parity, 32-bit row/batch invariance, and untied/edge-geometry checks for
 // basalt::prefill::stq (fused on-the-fly PAIR1 inner-basis FP16->FP16 block-MMA MoE prefill).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/prefill/moe_stq.hpp"
@@ -220,18 +221,20 @@ void cpu_ref_f64(int g_type, int u_type, int d_type, int n_embd, int n_ff, const
 }
 
 struct Err {
-    double max_abs = 0.0, rms_rel = 0.0;
+    double max_abs = 0.0, max_rel = 0.0, rms_rel = 0.0;   // max_rel: of the largest reference value
 };
 
 Err calc_err(const float* got, const double* ref, size_t n) {
     Err e{};
-    double se2 = 0.0, sr2 = 0.0;
+    double se2 = 0.0, sr2 = 0.0, peak = 0.0;
     for (size_t i = 0; i < n; ++i) {
         const double d = std::fabs((double) got[i] - ref[i]);
         e.max_abs = std::max(e.max_abs, d);
+        peak = std::max(peak, std::fabs(ref[i]));
         se2 += d * d;
         sr2 += ref[i] * ref[i];
     }
+    e.max_rel = e.max_abs / std::max(peak, 1e-12);
     e.rms_rel = std::sqrt(se2 / (double) n) / std::max(std::sqrt(sr2 / (double) n), 1e-12);
     return e;
 }
@@ -293,12 +296,13 @@ bool check_parity_case(const char* name, int g_type, int u_type, int d_type, int
     CK(cudaMemcpy(got_y.data(), d_dm, got_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
     const Err ey = calc_err(got_y.data(), ref_y.data(), ref_y.size());
     bool ok = ey.rms_rel < 2e-3;
-    std::printf("  %-30s (%dx%d ne=%d) vs_f64: rms=%.2e max=%.2e", name, n_embd, n_ff, ne, ey.rms_rel, ey.max_abs);
+    std::printf("  %-30s (%dx%d ne=%d) vs_f64: rms=%.2e max=%.2e max_rel=%.2e", name, n_embd, n_ff, ne, ey.rms_rel,
+                ey.max_abs, ey.max_rel);
     if (g_type == u_type && basalt::kernels::exl3_expert_supported(g_type, d_type, n_embd, n_ff)) {
         std::vector<double> old_y;
         replaced_f16_ref(g_type, d_type, n_embd, n_ff, d_blob, h_x.data(), h_src.data(), ne, swiglu_limit, st, old_y);
         const Err eo = calc_err(got_y.data(), old_y.data(), old_y.size());
-        std::printf(" | vs_old_f16: rms=%.2e max=%.2e", eo.rms_rel, eo.max_abs);
+        std::printf(" | vs_old_f16: rms=%.2e max=%.2e max_rel=%.2e", eo.rms_rel, eo.max_abs, eo.max_rel);
         if (!(eo.rms_rel < 2e-3)) ok = false;
     }
     if (capture_h) {
@@ -517,7 +521,7 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 77;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major < 8) return 77;   // the kernels build from sm_80 on
+    if (!basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) return 77;
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
 
