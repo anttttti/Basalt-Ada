@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 4c9a2d804de0499ca1408a3e4b506761ea47fe59717b80febc8f7a3c155924f7
+// table sha256 552a4307676fb2baad578c96ab58aed108bc9f8ec1eb60fd74d76cefcb1d67c6
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -102,6 +102,7 @@ BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt"
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ngram_draft, "--ngram-draft", Int, false, false, 0x4ff, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
@@ -153,7 +154,7 @@ BASALT_FLAG(stage_timing, "--stage-timing", Switch, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(stall_seconds, "--stall-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stats, "--stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stop_eos, "--stop-eos", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(suffix_draft, "--suffix-draft", Int, false, false, 0xff, 0x5f, 0, "", "", "basalt")
+BASALT_FLAG(suffix_draft, "--suffix-draft", Int, false, false, 0x4ff, 0x5f, 0, "", "", "basalt")
 BASALT_FLAG(tail_role_token, "--tail-role-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(temperature, "--temperature", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(tokens, "--tokens", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

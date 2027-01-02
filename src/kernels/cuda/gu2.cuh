@@ -438,8 +438,14 @@ constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // without spilling. The other formats need more registers, especially
 // IQ2_S and IQ3_S. 2048-value rows keep two blocks per SM in every
 // format; the 2560-value rows set no bound.
+// On sm_89 (an Ada second card) those bounds leave the 5120-value IQ1_S
+// and IQ2_XXS kernels too few registers and they spill; two blocks per
+// SM fit there. Every other architecture and format keeps its bound.
 template<int TG, int TU, int KC>
 inline constexpr int kGu2MinBlocks = KC == 64 ? 2 : KC != 160 || TG == 21 || TG == 22 ? 1
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                                    : TG == TU && (TG == 16 || TG == 19) ? 2
+#endif
                                     : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
