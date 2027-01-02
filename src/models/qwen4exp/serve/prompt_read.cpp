@@ -540,6 +540,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // With every expert in the cache a read streams none, so the shallow ring costs it nothing: one chunk in
             // the only slot takes it where its buffers do not fit at the full depth, before it lends a slot.
             uint64_t need_shallow = 0;
+            static_assert(kOwnShallowRing == Engine::kRingDecoding, "the start prices the shallow ring a read takes here");
             const bool one_card = !rt_.multi_gpu && !rt_.peer.valid() && rt_.xpeers.empty();
             if (!beside_ && one_card && rt_.o.batch <= 1 && tokens <= want && ring_now > rt_.kRingDecoding &&
                 p.cache->slots() >= (int64_t) rt_.g.n_layers * rt_.g.n_expert) {

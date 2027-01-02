@@ -46,9 +46,10 @@ uint64_t window_room(const LateAsk& a, int rows);
 /// a grow leaves free beside the reserve (`batch_kernels`: the slots' windows run on them), the mapping of the most host
 /// memory the start may lock, the RAM copy of the experts (`expert_bytes` whole) and the checkpoint pool (`checkpoint` each),
 /// what a paging driver withholds from a full card (`paged`: core::paged_full_loss at the reserve the start keeps) and what the
-/// home session's graphs take past their charge.
+/// home session's graphs take past their charge. No less than `own_read`: the room a prompt read of one chunk keeps for
+/// buffers of its own (own_read_room; 0 where no such read takes any).
 int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint,
-                        uint64_t paged);
+                        uint64_t paged, int64_t own_read);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

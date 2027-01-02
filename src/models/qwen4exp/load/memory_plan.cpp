@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
+#include "own_read_room.hpp"
 #include "dense_i8.hpp"
 #include "basalt/spec/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
@@ -749,10 +750,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
     const uint64_t paged = platform::gpu_memory_pages() ? core::paged_full_loss(c.free, c.free, c.total, c.reserve) : 0;
+    // the room a read of one chunk keeps for buffers of its own (cache_size), from the prompt part's session as the start
+    // carves it
+    int64_t own_read = 0;
+    if (o.serve && o.batch <= 1 && n_cards == 1 && !split && r.prefill_chunk > 0 && !r.spec_given) {
+        core::SessionState pss;
+        core::prompt_session_carve(g, want, g.n_expert_used, reinterpret_cast<void*>(uint64_t{1} << 20), pss, 0, -1);
+        const int tile = std::min(basalt::kernels::verify_window_rows(o.batch, spec), basalt::kernels::kGlueMaxT);
+        own_read = generate::own_read_room(sizing_free - fixed - window_b(tile) - (int64_t) experts_bytes,
+                                           (int64_t) generate::own_read_bytes(g, pss, r, generate::one_chunk_tokens(r)),
+                                           (int64_t) c.reserve);
+        delete[] pss.qsa_states;
+    }
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
                                                 (int64_t) experts_bytes, window_b, 0,
                                                 generate::room_after_rows(r, (c.kv_full - c.kv) * (uint64_t) sessions, slot_windows,
-                                                                          experts_bytes, bare.checkpoint, paged));
+                                                                          experts_bytes, bare.checkpoint, paged, own_read));
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;

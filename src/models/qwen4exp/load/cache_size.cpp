@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
+#include "own_read_room.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
@@ -234,9 +235,25 @@ int cache_size(Context& context) {
                                      : 0;
         const int64_t fixed = reserve_b + prefill_b + (int64_t) (bare.held() + bare.first) + gs_b + lptune_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes,
-                                          room_after_rows(o, kv_unbacked, slot_windows, expert_total_bytes, bare.checkpoint, paged_b));
+        // a read of one chunk in the only slot of one card keeps buffers of its own where one glue tile's rows leave them
+        // room: rows nobody asked for leave that room too
+        const bool lone_read = o.serve && o.batch <= 1 && o.gpus.mode == basalt::program::GpuMode::One && stages.empty() &&
+                               o.prefill_chunk > 0 && pf_borrow && !o.spec_given;
+        const int64_t own_read =
+            lone_read ? own_read_room((int64_t) free_b - fixed - window_b(std::min(want, basalt::kernels::kGlueMaxT)) -
+                                          (int64_t) expert_total_bytes,
+                                      (int64_t) own_read_bytes(g, ss, o, one_chunk_tokens(o)), reserve_b)
+                      : 0;
+        const auto rows_for = [&](int64_t read) {
+            return auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                    (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes,
+                                    room_after_rows(o, kv_unbacked, slot_windows, expert_total_bytes, bare.checkpoint, paged_b, read));
+        };
+        const int rows = rows_for(own_read);
+        if (own_read > 0 && rows < rows_for(0))
+            basalt::log::info("basalt generate", "verify windows of %d rows, not %d: the wider ones would take the room a prompt "
+                              "read of one chunk keeps for buffers of its own (--spec %d asks for them)",
+                              rows, rows_for(0), rows_for(0));
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)

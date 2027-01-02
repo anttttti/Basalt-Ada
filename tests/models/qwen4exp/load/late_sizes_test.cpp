@@ -14,6 +14,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
+#include "models/qwen4exp/load/own_read_room.hpp"
 #include "models/qwen4exp/load/pin_plan.hpp"
 #include "models/qwen4exp/load/split.hpp"
 #include "models/qwen4exp/load/tensor_budget.hpp"
@@ -241,10 +242,10 @@ int main() {
         const uint64_t pool = generate::checkpoint_topup(0, running, limit, o.prompt_cache, o.batch) + running;
         const uint64_t paged = 512 * MiB, past = models::qwen4exp::serve::kHomeSetPast;
         const uint64_t later = kv + models::qwen4exp::serve::kGraphHeadroom + core::pin_mapping_bytes(experts + pool) + paged + past;
-        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged); };
+        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, 0); };
         check(o.prompt_cache > 0 && taken() == later,
               "the K/V, the room its grows leave free, the locked memory's mapping and the graphs past their charge");
-        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running, paged) ==
+        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running, paged, 0) ==
                   core::pin_mapping_bytes(experts + pool) + paged + past,
               "a K/V backed at the start grows no more");
         // the pool as the start locks it: the solo chain's blocks, then the slots' top-up at the start's own size
@@ -258,6 +259,36 @@ int main() {
             kept = kept && (rows == 8 || avail - (later - core::pin_mapping_bytes(experts + pool)) - locked - generate::window_room(la, rows) >= experts);
         }
         check(kept && seen[8] && seen[16] && seen[24] && seen[32], "every width is taken only with room for all of it");
+        // ---- and none takes the room a read of one chunk keeps for buffers of its own
+        {
+            constexpr int64_t reserve = (int64_t) (544 * MiB), own = (int64_t) (4096 * MiB), margin = generate::kOwnReadMargin;
+            check(generate::own_read_room(own - reserve - 1, own, reserve) == 0 && generate::own_read_room(1ll << 40, 0, reserve) == 0,
+                  "a read that lends at one tile's rows, or takes no buffers of its own, asks for no room");
+            check(generate::own_read_room(own - reserve, own, reserve) == own + margin - reserve,
+                  "a read that fits at one tile's rows keeps its buffers, their floor and the margin, the reserve aside");
+            check((uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, (int64_t) later + 1) == later + 1 &&
+                      (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, 1) == later,
+                  "the read's room and the later terms are not both taken: the larger counts");
+            const auto wb = [&](int r) { return (int64_t) generate::window_room(la, r); };
+            const auto rows_at = [&](int64_t left_tile, bool read) {   // `left_tile`: free beside every expert at one tile
+                const int64_t avail = (int64_t) experts + wb(8) + left_tile;
+                const int64_t ask = read ? generate::own_read_room(left_tile, own, reserve) : 0;
+                Options d;
+                d.prompt_cache = 0;
+                return generate::auto_window_rows(1, 32, la.k, false, false, avail, (int64_t) experts, wb, 0,
+                                                  generate::room_after_rows(d, 0, true, experts, 0, 0, ask));
+            };
+            const int64_t fits = own - reserve, home = (int64_t) models::qwen4exp::serve::kHomeSetPast;
+            check(rows_at(fits + wb(32) - wb(8) + margin - 1, true) < 32 && rows_at(fits + wb(32) - wb(8) + margin, true) == 32,
+                  "the widest rows need the read's room beside them");
+            check(rows_at(fits, true) == 8 && rows_at(fits, false) == 32,
+                  "where only one tile's rows leave the read its room, the rows stay one tile");
+            check(rows_at(fits - 1, true) == rows_at(fits - 1, false) && rows_at(home + wb(32) - wb(8), true) == 32,
+                  "where the read lends at any width, the rows are what they were");
+            Options given;
+            given.spec_given = true;
+            check(generate::room_after_rows(given, kv, true, experts, running, paged, own) == 0, "a given width keeps its rows");
+        }
         o.resident_pin = false;
         o.prompt_cache = 0;
         check(taken() == kv + models::qwen4exp::serve::kGraphHeadroom + paged + past, "no locked memory, no mapping");
