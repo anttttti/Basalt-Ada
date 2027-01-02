@@ -83,6 +83,16 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+/// d += a b on mma.m16n8k16 with FP16 operands and FP16 sums, two values a register: FP32 sums can
+/// run at half its rate.
+__device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
 #if BASALT_CUDA_CC >= 100
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
 template <int KS, bool BF4 = false>
@@ -113,16 +123,6 @@ __device__ __forceinline__ void e2m1x4_half2(uint32_t x, uint32_t& lo, uint32_t&
     const uint32_t h = __byte_perm(0x3A383400u, 0x42403E3Cu, sel) | ((x & 0x08080808u) << 4);   // the FP16s' high bytes
     lo = __byte_perm(h, 0u, 0x1404);
     hi = __byte_perm(h, 0u, 0x3424);
-}
-
-/// d += a b on mma.m16n8k16 with FP16 operands and FP16 sums, two values a register: FP32 sums can
-/// run at half its rate.
-__device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
 }
 
 /// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
@@ -919,6 +919,17 @@ __device__ __forceinline__ uint32_t e4m3x2_f16_bits(uint32_t w) {
     const uint32_t nan = NaN ? ((nan_hi >> 7 & 1u) | (nan_hi << 1 & 0x10000u)) * 0x7E00u : 0u;
     return *reinterpret_cast<const uint32_t*>(&h) | nan;
 }
+// Whether each 32 inputs sum in FP16: only sm_86 runs FP32 sums at half the rate, and MXFP4 gains nothing by it.
+template <bool W4>
+inline constexpr bool kF16Sums = BASALT_CUDA_CC == 86 && !W4;
+
+// Four E4M3 codes as two f16 pairs of 2^-8 their values, exactly: a code's seven low bits are an f16's top exponent
+// and mantissa bits, whose bias is 8 more. (A NaN code becomes 480 / 256; the converter writes none.)
+__device__ __forceinline__ void e4m3x4_f16_256th(uint32_t x, uint32_t& lo, uint32_t& hi) {
+    const uint32_t p = __byte_perm(x, 0u, 0x1404u), q = __byte_perm(x, 0u, 0x3424u);
+    lo = (p & 0x80008000u) | ((p & 0x7F007F00u) >> 1);
+    hi = (q & 0x80008000u) | ((q & 0x7F007F00u) >> 1);
+}
 // Four E2M1 codes in the low nibble of each byte of `v` as four f16 values in two packed pairs. E2M1's
 // magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6, whose f16 low bytes are all zero; only the high byte needs a
 // table lookup, with the sign bit moved into its top bit.
@@ -1115,16 +1126,31 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
                     const uint8_t* q = bp[r] + KS * 32;
                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
-                    b0a = e4m3x2_f16_bits<!W4>(b0); b0b = e4m3x2_f16_bits<!W4>(b0 >> 16);
-                    b1a = e4m3x2_f16_bits<!W4>(b1); b1b = e4m3x2_f16_bits<!W4>(b1 >> 16);
+                    if constexpr (kF16Sums<W4>) {
+                        e4m3x4_f16_256th(b0, b0a, b0b);
+                        e4m3x4_f16_256th(b1, b1a, b1b);
+                    } else {
+                        b0a = e4m3x2_f16_bits<!W4>(b0); b0b = e4m3x2_f16_bits<!W4>(b0 >> 16);
+                        b1a = e4m3x2_f16_bits<!W4>(b1); b1b = e4m3x2_f16_bits<!W4>(b1 >> 16);
+                    }
                 }
                 const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
                 const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
                 float d[4] = {};
+                if constexpr (!kF16Sums<W4>) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                kernels::mxmma::mma_f16_k16(d, ah0, b0a, b0b, d);
-                kernels::mxmma::mma_f16_k16(d, ah1, b1a, b1b, d);
+                    kernels::mxmma::mma_f16_k16(d, ah0, b0a, b0b, d);
+                    kernels::mxmma::mma_f16_k16(d, ah1, b1a, b1b, d);
 #endif
+                } else {
+                    // Each 32 inputs sum in FP16: at most 32 x 448 x 448 / 256 = 25,088, so none overflows.
+                    uint32_t h[2] = {};
+                    mma_f16_acc(h, ah0, b0a, b0b);
+                    mma_f16_acc(h, ah1, b1a, b1b);
+                    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+                    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+                    d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
+                }
                 acc[r][0] = fmaf(d[0], fa0 * fb0, acc[r][0]);
                 acc[r][1] = fmaf(d[1], fa0 * fb1, acc[r][1]);
                 acc[r][2] = fmaf(d[2], fa1 * fb0, acc[r][2]);
@@ -1138,6 +1164,11 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
         __syncthreads();
     }
     cp_wait<0>();
+    if constexpr (kF16Sums<W4>)   // the weights entered as 2^-8 of their values
+#pragma unroll
+        for (auto& row : acc)
+#pragma unroll
+            for (float& v : row) v *= 256.0f;
 
     if constexpr (SWIGLU) {
 #pragma unroll
