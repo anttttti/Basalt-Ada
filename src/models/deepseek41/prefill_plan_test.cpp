@@ -14,13 +14,32 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void stq_cpu_share() {
+    const std::vector<int> ones(100, 1);
+    CHECK(stq_cpu_take({}, 0, 16, 8, 2048) == 0);
+    CHECK(stq_cpu_take({1}, 1, 32, 8, 2048) == 0);   // nothing left on the bus to hide the work behind
+    CHECK(stq_cpu_take(ones, 100, 0, 8, 2048) == 0);
+    CHECK(stq_cpu_take(std::vector<int>(100, 16), 100, 16, 8, 2048) < stq_cpu_take(std::vector<int>(100, 16), 100, 16, 16, 2048));
+    CHECK(stq_cpu_take({1}, 8, 16, 8, 2048) == 1);
+    const size_t few = stq_cpu_take(ones, 100, 4, 8, 2048), many = stq_cpu_take(ones, 100, 16, 8, 2048);
+    CHECK(few > 0 && few < many && many < 100);      // more workers take more, the card keeps some
+    CHECK(stq_cpu_take(std::vector<int>(100, 24), 100, 16, 8, 2048) < many);
+    CHECK(stq_cpu_take(ones, 100, 16, 8, 10) == 10);
+}
+
 static void early_experts() {
     using Plan = EarlyExperts;
     constexpr int n = Plan::kSlots;
-    CHECK(Plan::limit(-32, false) == 0 && Plan::limit(0, false) == 0 && Plan::limit(31, false) == 0);
-    CHECK(Plan::limit(32, false) == 1 && Plan::limit(32 * n - 1, false) == n - 1);
-    CHECK(Plan::limit(32 * n, false) == n && Plan::limit(kHomeChunk, false) == n);
-    CHECK(Plan::limit(32, true) == 0 && Plan::limit(kHomeChunk, true) == 0);
+    // limit() is the staging switch: every slot with BASALT_R1_SPEC asking for speculative staging, none without it,
+    // whatever the rows. The value is read once, so a process sees only the setting it started with: the CTest gate
+    // runs this binary twice, with and without the variable (cmake/artifact_tools.cmake).
+    const char* spec = std::getenv("BASALT_R1_SPEC");
+    const int want = spec && spec[0] != '\0' && spec[0] != '0' ? n : 0;
+    CHECK(Plan::limit(-32, false) == want && Plan::limit(0, false) == want && Plan::limit(31, false) == want);
+    CHECK(Plan::limit(32, false) == want && Plan::limit(32 * n, false) == want && Plan::limit(kHomeChunk, false) == want);
+    CHECK(Plan::limit(32, true) == want && Plan::limit(kHomeChunk, true) == want);
+    CHECK(Plan::limit(32, true) == Plan::limit(kHomeChunk, false));   // the rows and the layout do not move it
+    CHECK(Plan::pad() == false);
     // A repeated prediction can claim only one destination, even with a partially filled buffer.
     uint8_t src[2 * n] = {}, dst[n] = {};
     Plan partial;
@@ -35,35 +54,37 @@ static void early_experts() {
         if (i != 1) CHECK(!partial.slots[i].src);
         for (int j = 0; j < i; ++j) CHECK(partial.slots[i].dst != partial.slots[j].dst);
     }
-    // The row budget can end the first launch before the expert limit. The next launch uses the other buffer.
+    // The row budget can end the first launch before the expert limit. The next launch uses the other buffer, and a
+    // prediction may only serve the group whose buffer holds its bytes: with the slots filled the way stage_next()
+    // fills them (the i-th prediction in slot i, buffer i / kStageExperts), the first launch keeps its predictions
+    // and the second keeps only those whose bytes landed in its own buffer.
     for (int first : {1, 4, kStageExperts - 1, kStageExperts}) {
         Plan plan;
         std::vector<int> used;
         for (int i = 0; i < n; ++i) {
             used.push_back(i);
-            plan.slots[i] = {n - i - 1, src + n - i - 1, dst + i};
+            plan.slots[i] = {i, src + i, dst + i, i / kStageExperts};
         }
         plan.match(used, first);
         for (int i = 0; i < n; ++i) {
             const auto& slot = plan.slots[i];
-            const int e = i < first ? i : i - kStageExperts + first;
-            if (i < first || i >= kStageExperts) {
-                CHECK(slot.ready(i / kStageExperts, e, src + e));
-                CHECK(slot.dst == dst + n - 1 - e);
-            } else {
-                CHECK(!slot.src && slot.dst);
-            }
+            const int e = i < first ? i : i - kStageExperts + first;   // the used row this position serves
+            const bool own = i < first || e >= kStageExperts;          // ... only from its own buffer
+            CHECK((e >= 0 && slot.ready(i / kStageExperts, e, src + e)) == own);
+            if (own) CHECK(slot.dst == dst + e);
+            else CHECK(!slot.src && slot.dst);
             for (int j = 0; j < i; ++j) CHECK(slot.dst != plan.slots[j].dst);
         }
     }
-    // Even IDs are predicted in reverse order. Odd IDs need their own free slots.
+    // Even IDs are predicted in reverse order in both buffers. Odd IDs need their own free slots, and a prediction
+    // in the wrong buffer serves nothing: each group keeps only the hits whose bytes it holds.
     for (int count : {0, 1, kStageExperts - 1, kStageExperts, kStageExperts + 1, n - 1, n, n + 1}) {
         std::vector<int> used;
         for (int e = 0; e < count; ++e) used.push_back(e);
         Plan plan;
         for (int i = 0; i < n; ++i) {
-            const int e = 2 * (n - i - 1);
-            plan.slots[i] = {e, src + e, dst + i};
+            const int e = 2 * (kStageExperts - 1 - i % kStageExperts);
+            plan.slots[i] = {e, src + e, dst + i, i / kStageExperts};
         }
         CHECK(plan.staged(0, src));
         CHECK(!plan.staged(0, src + 1));
@@ -81,7 +102,7 @@ static void early_experts() {
             const int group = i / kStageExperts;
             const bool hit = i < count && i % 2 == 0;
             CHECK(slot.ready(group, i, src + i) == hit);
-            if (hit) CHECK(at == n - 1 - i / 2);
+            if (hit) CHECK(at == (i < kStageExperts ? kStageExperts : n) - 1 - i / 2);
             CHECK(!slot.ready(group, i, src + i + 1));  // changed RAM backing
             CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
@@ -95,6 +116,7 @@ static void early_experts() {
 
 int main() {
     early_experts();
+    stq_cpu_share();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
@@ -173,6 +195,10 @@ int main() {
     CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
     CHECK(engram_scratch_rows(kGridChunk) == 5120);
     CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    // a rest of at most kRideRows is spread over the full chunks; a longer one, or no full chunk, keeps the plan
+    CHECK(ride_chunk(16384 + 100) == 16484 && ride_chunk(16384 + kRideRows) == 16384 + kRideRows);
+    CHECK(ride_chunk(16384 + kRideRows + 1) == 0 && ride_chunk(16384) == 0 && ride_chunk(9000) == 0);
+    CHECK(ride_chunk(3 * 16384 + 100) == 16384 + 34);
     CHECK(engram_stripe(kMinChunk) == kMinChunk);
     CHECK(engram_stripe(kHomeChunk) == 1024);
     CHECK(engram_stripe(kMaxChunk) == 3072);
@@ -181,6 +207,16 @@ int main() {
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    // a short read planned for itself: one 2048 chunk when the room holds it, and it degrades to the
+    // short chunk (two chunks) when it does not - never to an error
+    CHECK(plan_chunk(d, chunk_bytes(d, 2048, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == 2048);
+    CHECK(plan_chunk(d, chunk_bytes(d, 1024, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == kShortChunk);
+    // and a read shorter than the short chunk still plans the short chunk, so its workspaces stay warm
+    CHECK(plan_chunk(d, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, std::max(kShortChunk, 42)).chunk
+          == kShortChunk);
+    CHECK(stage_rows(6, kMaxChunk + kRideRows, 384) == kMaxChunk + kRideRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     {
@@ -211,6 +247,16 @@ int main() {
     CHECK(f.chunk == 0 && f.error.find("not enough free device memory") != std::string::npos);
     f = plan_chunk(d, 0, 0, kLong);
     CHECK(f.chunk == 0 && !f.error.empty());
+    // the KV pool's budget: the grid's chunk where the context fits beside it, else the largest smaller chunk that lets it
+    {
+        const uint64_t ctx = 1 * GiB, at = [&](int c) { return chunk_bytes(d, c, c) + kMargin; }(kGridChunk);
+        CHECK(pool_budget(d, 2 * GiB + at + ctx, 2 * GiB, ctx) == ctx);
+        const uint64_t half = chunk_bytes(d, kGridChunk / 2, kGridChunk / 2) + kMargin;
+        CHECK(half < at && pool_budget(d, 2 * GiB + at + ctx - 1, 2 * GiB, ctx) == at + ctx - 1 - half);
+        const uint64_t least = chunk_bytes(d, kMinChunk, kMinChunk) + kMargin;
+        CHECK(pool_budget(d, least + 5, 0, ctx) == 5);   // nothing holds the context: what the least chunk leaves
+        CHECK(pool_budget(d, least, 0, ctx) == 0);
+    }
     // an explicit range
     f = plan_chunk(d, 24 * GiB, kMargin, kLong, 1024, 512);
     CHECK(f.chunk == 1024);
@@ -219,14 +265,15 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
-    // the staged groups count from the pairs a chunk of this prompt holds
+    // the staged groups count from the pairs a chunk of this prompt holds: the threshold sits past what any chunk
+    // can hold (the read-ahead ring stays off until a long chunk runs it again), so a planned chunk is its
+    // workspaces alone at every width
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
-    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + ahead_bytes(d));
-    // a chunk that fits only without its staged groups does not fit
-    const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
-    CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
-    CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384));
+    CHECK(chunk_bytes(d, kMaxChunk, kLong) == workspace_bytes(d, kMaxChunk));
+    // and the full chunk now plans on its workspaces alone
+    CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk == 16384);
     // An STQ/EXL3 pack never starts the MMQ read-ahead ring: ahead_bytes is 0 (for both tier_reserve and chunk_bytes),
     // while MMQ packs keep their full read-ahead reserve.
     {
@@ -236,7 +283,6 @@ int main() {
         CHECK(ahead_bytes(d) == kAheadSlots * d.expert_blob_bytes * kStageExperts && ahead_bytes(d) > 0);
         CHECK(ahead_bytes(s) == 0);
         CHECK(chunk_bytes(s, 16384, kLong) == workspace_bytes(s, 16384));
-        CHECK(chunk_bytes(s, (int) pairs_chunk, kLong) == workspace_bytes(s, (int) pairs_chunk));
         CHECK(plan_chunk(s, workspace_bytes(s, 16384) + kMargin, kMargin, kLong).chunk == 16384);
         CHECK(per_token_bytes(s) == per_token_bytes(d) + 2 * (uint64_t) d.n_embd - (uint64_t) d.n_embd * 36 / 32);
         // Mixed STQ + native packs skip the MMQ read-ahead ring too, while counting both kinds' staging buffers.
@@ -244,7 +290,9 @@ int main() {
         both.native_experts = true;
         CHECK(ahead_bytes(both) == 0);
         CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
-        CHECK(fixed_bytes(both, 1024) - fixed_bytes(s, 1024) == 2 * (kStageExperts - 1) * d.expert_blob_bytes);
+        const uint64_t rows = (uint64_t) stage_rows(d.n_used, 1024, d.n_expert) * 4;   // a slot's token ids
+        CHECK(fixed_bytes(both, 1024) + kStqStages * (d.expert_blob_bytes + rows) ==
+              fixed_bytes(s, 1024) + 2 * (kStageExperts * d.expert_blob_bytes + rows));
         CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
     }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short

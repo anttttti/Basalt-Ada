@@ -9,6 +9,7 @@
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
 // variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -740,13 +741,16 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
                     (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
-    const dim3 threads(256);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
-    else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
-    else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    // long rows take 16 warps a block, as in launch()
+    if (ct <= 2 && n_in / 32 >= 128) {
+        if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+        else launch_pdl(mx_mmvq_grouped_kernel<TY, 2, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    } else if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 grouped MMVQ launch: %s", cudaGetErrorString(e));
 }
@@ -942,8 +946,9 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     }
 #define RELU2_GO(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 1>, dim3((unsigned) (n_out / 32)), \
                                      dim3(64 * WPB), 0, s, w, x, q, n_in, n_out, ncols, cap)
-    // two 16-row groups of 16 warps (8 below 96 blocks of K)
-    if (n_in / 32 >= 96) { if (ncols <= 8) RELU2_GO(1, 16); else RELU2_GO(2, 16); }
+    // two 16-row groups of 16 warps (8 below 96 blocks of K, and on sm_86 for two column tiles: 1024 threads leave each too
+    // few registers for them)
+    if (n_in / 32 >= 96 && (ncols <= 8 || core::kCudaCC != 86)) { if (ncols <= 8) RELU2_GO(1, 16); else RELU2_GO(2, 16); }
     else { if (ncols <= 8) RELU2_GO(1, 8); else RELU2_GO(2, 8); }
 #undef RELU2_GO
     const cudaError_t e = cudaGetLastError();

@@ -308,6 +308,7 @@ private:
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
+    std::vector<uint32_t> expert_bytes_, slot_room_;   // [layer * n_expert + e]: the expert's size (empty: one size a layer), and its slot's
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
@@ -440,6 +441,7 @@ private:
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
+    bool warm_loan{};        // the start's first warm read lends, as a read of several chunks will: see warm_prompt_path
     // a solo request's fits before its prompt read leave their handoffs to the peer to that read: (peer slot, its
     // expert, the expert it takes), done by the split's loan of the slot or else before the first window
     bool peer_defer{};
@@ -872,6 +874,7 @@ private:
     int init_verify();
     int init_tiers();
     void share_slots();
+    void plan_sized_swaps();
     int init_memory();
     int capture_windows();
 };

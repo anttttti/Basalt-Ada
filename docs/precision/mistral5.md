@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales, the MTP block's stay FP8; `--kv k8v4` and `--kv nvfp4` store [4-bit rows](mistral5-kv4.md) |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
@@ -29,6 +29,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
   This also applies when automatic placement moves work to temporary GPU copies during a reply.
   Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
+- **MXFP4 experts below sm_89:** with a second card that computes its own prompt experts, each card sums its part of a
+  row in FP32 and the norm is applied to the joined row, so a joined row can differ in the last bits from one a single
+  card sums.
+- **GGUF experts below sm_89:** on a card, decode and prompts read 8-bit activations (q8_1) against the stored blocks. Where a
+  prompt chunk copies in whole layers, its rows go through the batched MMQ kernels, sorted by expert; where it copies in only the
+  experts its rows chose, through decode's kernels. With a second card that computes its own experts, each card sums its part of
+  a row in FP32 and the norm is applied to the joined row, so a joined row can differ in the last bits from one a single card sums.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
   scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not
@@ -50,7 +57,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
+  itself reads the key and value rows in the format `--kv` names. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
   Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
   A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
@@ -62,6 +69,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+  A pack's DFlash 2 drafter proposes under the same rule: its NVFP4 rounding changes which drafts are offered, never the
+  output. Its start leaves the MTP block's expert layer out, so its expert cache can differ from an MTP start's the same way.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -103,6 +112,44 @@ percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. K
 paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
 mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
 output does not change.
+
+### GGUF experts
+
+The reference is the release with its MXFP4 experts, so these scores include what the GGUF quantization costs. The pack has IQ3_S
+experts and ran below sm_89 on two cards in peer mode, with `--kv fp8` and the expert tiers pinned to one placement. The full suite,
+paired against prompts that copy every off-card expert to the main card and compute it there with decode's kernels:
+
+| Prompt path | KLD mean | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| decode's kernels, main card only | 0.05154 ± 0.00152 | 92.206 ± 0.176% | 1.06051 ± 0.00189 |
+| batched kernels, both cards computing | 0.05152 ± 0.00152 | 92.195 ± 0.177% | 1.06042 ± 0.00189 |
+| paired difference | -0.00002 ± 0.00003 | -0.011 ± 0.010 points | |
+
+27 of the 417 conversations have a prompt above 320 tokens, which the chunked prompt path reads (44,355 rows). On those the paired
+difference is +0.00006 ± 0.00010 in KLD and -0.056 ± 0.054 points in top-1 agreement. Scored alone from a fresh start, instead of
+after other conversations whose experts left temporary copies on the card, they give +0.00001 ± 0.00009 in KLD and +0.068 ± 0.054
+points in top-1 agreement.
+
+The second card's part alone was measured against the same build with that card's prompt computation switched off, at the same
+placement: +0.00008 ± 0.00012 in KLD and +0.011 ± 0.043 points in top-1 agreement on the 27 conversations.
+
+## Tight staging
+
+With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
+in chunks where slices of a layer's MXFP4 experts fit; the default reads it in
+16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
+says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
+suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop,
+with slices for every read over 320 rows:
+
+| | default | `--prompt-tight-staging` |
+|---|---:|---:|
+| Mean KLD | 0.00475 ± 0.00040 | 0.00607 ± 0.00062 |
+| Top-1 agreement | 97.89 ± 0.14 % | 97.66 ± 0.17 % |
+| PPL ratio | 1.0043 ± 0.0004 | 1.0057 ± 0.0006 |
+
+Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. On a card without room
+for two layers' staging, reads of up to 1,024 rows run as decode windows since then ([prompt](../models/mistral5.md#prompt-and-decode)).
 
 ## Tensor mode
 

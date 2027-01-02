@@ -1,7 +1,8 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
 // negative, odd or outside the section is refused), the projection shapes it can round, the drafter shapes inside the
 // planner's limits and those its section can hold (host only, no pack file).
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_legacy.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 
 #include <cstdio>
 #include <string>
@@ -64,6 +65,18 @@ int main() {
           "target layers at int's and uint64's edges are refused, not wrapped");
     check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
 
+    const std::vector<int> taps{5, 15, 25, 35, 45};
+    const Json noncausal = layer("false");
+    check(dflash2_legacy_flash_mean(2560, 48, noncausal, taps), "legacy Flash-Next taps use stream means");
+    check(!dflash2_legacy_flash_mean(2560, 48, layer("true"), taps) &&
+              !dflash2_legacy_flash_mean(2560, 48, layer("0"), taps),
+          "only an explicit non-causal setting selects legacy means");
+    check(!dflash2_legacy_flash_mean(2048, 48, noncausal, taps) && !dflash2_legacy_flash_mean(2560, 50, noncausal, taps),
+          "other target geometries keep block-input taps");
+    check(!dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 35}) &&
+              !dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 45, 35}),
+          "a partial or reordered set of projection inputs keeps block-input taps");
+
     // the limits hold whatever the section holds: shapes a huge section would hold, past the row limit
     check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");
     check(dflash2_shapes_fit(2048, 1, 1 << 23, 1 << 23, 128, 6144, 16, 5, UINT64_MAX) &&
@@ -75,6 +88,26 @@ int main() {
           "ff or the selector's rank past the row limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, (1 << 13) + 1, 256, 2048), "taps whose fc K passes the K limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 0, 2048), "a zero rank");
+
+    // the record's own values: whole settings in int's range, a tensor's stored type and the bytes its values take
+    bool ok1 = true, ok2 = true;
+    const Json set = entry("{\"a\": -7, \"b\": 2147483648, \"c\": 1.0, \"q\": {\"type\": \"Q8_0\"}, \"n\": {}}");
+    check(dflash2_int(set, "a", ok1) == -7 && ok1 && dflash2_int(set, "b", ok2) == 0 && !ok2, "a setting past int's range is refused");
+    ok1 = ok2 = true;
+    check(dflash2_int(set, "c", ok1) == 0 && !ok1 && dflash2_int(set, "none", ok2) == 0 && !ok2, "a fractional or missing setting is refused");
+    // an older pack's name for a setting stands in for a missing one only
+    const Json older = entry("{\"n_layers\": 5, \"window\": 1.0, \"sliding_window\": 2048, \"heads\": 16, \"n_head\": 8}");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "layers", ok1, "n_layers") == 5 && ok1 && dflash2_int(older, "layers", ok2) == 0 && !ok2,
+          "an older pack's key is read where the loader names it");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "heads", ok1, "n_head") == 16 && ok1 && dflash2_int(older, "window", ok2, "sliding_window") == 0 && !ok2,
+          "a setting under its own key wins over the older key, also when it is refused");
+    check(dflash2_stored_type(set.get("q")) == "Q8_0" && dflash2_stored_type(set.get("n")) == "BF16" && dflash2_stored_type(nullptr) == "BF16",
+          "a tensor's stored type, BF16 when its record names none");
+    check(dflash2_stored_bytes("BF16", 6400) == 12800 && dflash2_stored_bytes("Q8_0", 6400) == 6800 &&
+              dflash2_stored_bytes("NVFP4_PLANES", 6400) == 3600 && dflash2_stored_bytes("F32", 6400) == 0,
+          "the bytes of 6400 values in each stored type, none for another");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

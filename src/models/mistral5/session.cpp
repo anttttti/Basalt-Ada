@@ -106,11 +106,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_ng = (int32_t*) a(4);
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
-    {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-        bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
-    }
+    w.ex_scr = a(bk::native_expert_scratch_bytes(RW * g.n_used, g.n_ff_exp));   // a window's
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
@@ -136,7 +132,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
 std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(mtp_kv_fmt(kv)), (uint64_t) kIdxRowBytes});
     return per;
 }
 
@@ -443,7 +439,7 @@ bool Session::init(std::string& err) {
         kv_layers_.reserve((size_t) n_kv);
         kv_layer_cs_.reserve((size_t) n_kv);
         for (int i = 0; i < n_kv; ++i) {
-            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? mtp_kv_fmt(m_.kv_fmt()) : m_.kv_fmt();
             const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
             uint8_t* p = (uint8_t*) pk_.add(row_b, m_.context(), err, /*host_vmm=*/true);
             if (!p) return false;
@@ -461,7 +457,7 @@ bool Session::init(std::string& err) {
             caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_};
         if (mtp)
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
-                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
+                                   mtp_kv_fmt(m_.kv_fmt()), kv_layer_cs_[caches_.size()], idx_cs_};
     } else {
         std::vector<void*> at;
         cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
@@ -472,7 +468,9 @@ bool Session::init(std::string& err) {
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches_.size(); ++i)
             caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_, 0};
-        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
+        if (mtp)
+            mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1],
+                                   mtp_kv_fmt(m_.kv_fmt()), cs_, 0};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
@@ -505,6 +503,7 @@ bool Session::init(std::string& err) {
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
     }
+    if (m_.dflash() && !m_.dflash()->open(dfs_, err)) return false;
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
         return alloc(bytes, k);
@@ -532,6 +531,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         batch_logits_ = nullptr;
         win_rows_ = 0;
         mtp_next_ = 0;
+        dfs_.reset(0);
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -618,6 +618,11 @@ bool Session::settle(int64_t pos, std::string& err) {
                 drain.st = nullptr;
             }
             mtp_next_ = to;
+        }
+        Session* self = this;
+        if (!dflash_keep(&self, &n, 1, err)) {
+            stale_ = true;
+            return false;
         }
     } catch (const std::exception& e) {
         err = e.what();

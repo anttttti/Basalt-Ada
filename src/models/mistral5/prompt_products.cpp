@@ -178,6 +178,7 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
     gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
     gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+    pr_.weights = rw;
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
@@ -187,39 +188,43 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
-    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+                     const float* rw, int e0, int e1, bool rebase) {
+    const int NE = g.n_expert, n = (e1 < 0 ? NE : e1) - e0, LT = g.n_latent, F = g.n_ff_exp;
+    if (e0 == 0 && !rebase) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    // bounds hold positions in the sorted rows, so a range of the experts reads and writes its own rows
+    mx::plan_blocks_w4(b.bounds + e0, n, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
-    up.blobs = up_blobs;
+    up.blobs = up_blobs + e0;
     up.w_rows = F;
     up.w_cols = LT;
-    up.n = NE;
+    up.n = n;
     up.act = xq_lat;
     up.act_rows = lat_rows;
-    up.bounds = b.bounds;
+    up.bounds = b.bounds + e0;
     up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
+    up.blocks = mx::max_blocks_w4(max_pairs, n);
     up.ids = b.tok;
     up.w_mxfp4 = true;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
+    up.relu2_base = rebase ? b.bounds + e0 : nullptr;   // the hidden rows from this range's first pair
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
     dn.colmajor_w4 = colmajor_down;
     dn.down_sectors = down_sectors;
-    dn.blobs = dn_blobs;
+    dn.blobs = dn_blobs + e0;
     dn.w_rows = LT;
     dn.w_cols = F;
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
+    dn.act_base = up.relu2_base;
+    dn.relu2_base = nullptr;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
     if (rw) {
-        cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
+        if (e0 == 0) cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
         dn.dst_tok = b.tok;
         dn.dst_weights = rw;
     }
@@ -233,6 +238,8 @@ void PromptPath::int8_experts(int l, const float* lat, const int32_t* ids, int r
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp;
     for (int r = 0; r < rows; r += (int) kInt8Rows) {
         const int n = (int) std::min<int64_t>(kInt8Rows, rows - r), P = n * k;
+        // the pairs the second card computes (ids < 0) gather the block's first row; their outputs are never read
+        if (pr_.active) cudaMemsetAsync(eb_.tok, 0, (size_t) P * 4, st);
         bk::moe_sort(ids + (size_t) r * k, n, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
         mmq::quantize(lat + (size_t) r * LT, eb_.tok, xq_int8_, kTypeMxfp4, LT, LT, P, st);
         mmq::Product up;
@@ -271,30 +278,37 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    if (!kPreSm89 && !lat_ready) quantize_latent(lat, rows, st);
-    if (kPreSm89 && !routed_ && rows > kInt8Rows) {
+    const bool native = !m_.pack().experts[(size_t) l].mxfp4();   // (never sliced, routed or beside a scan)
+    if (!kPreSm89 && !native && !lat_ready) quantize_latent(lat, rows, st);
+    // the products' rows can cover the latents (lay_work), which a later product or the second card's copy still reads
+    if (kPreSm89 && !routed_ && (gguf_int8_ || (!native && (rows > kInt8Rows || pr_.active)))) {
         cudaMemcpyAsync(route_act_, lat, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);
         lat = reinterpret_cast<const float*>(route_act_);
     }
+    if (pr_.active) ids = experts_peer(l, lat, ids, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
-    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    if (kPreSm89) {
-        int8_experts(l, lat, ids, rows, out, st);
-    } else {
-        const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
-        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                        (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
-    }
+    const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     if (l == 0) pass_rows_ += rows;
-    if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
-    if (staging_ && !hold_) {
-        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
-        // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) {
-            std::string err;
-            if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
-        }
+    // a layer's units in turn (one unless sliced_), each waiting for its bank's copies
+    for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
+        const Unit& unit = stage_units_[(size_t) u];
+        if (staging_) cudaStreamWaitEvent(st, copied_[u % banks_], 0);
+        if (gguf_int8_)
+            iq_experts(l, lat, ids, rows, out, st);
+        else if (native)
+            native_experts(l, lat, ids, rows, out, st);
+        else if (kPreSm89)
+            int8_experts(l, lat, ids, rows, out, st);
+        else
+            expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                            reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                            (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors, nullptr,
+                            unit.e0, unit.e1);
+        if (staging_ && !hold_) release_unit(u, rows, st);   // only the last chunk releases the bank
+    }
+    if (pr_.active) {   // the caller's next products write over `out` and, once the second card's copy is out, the latents
+        prompt_partial(out, ids, pr_.weights, rows, g.n_used, LT, pr_.own, st);
+        cudaStreamWaitEvent(st, pr_.sent, 0);
     }
 }
 

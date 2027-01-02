@@ -152,8 +152,24 @@ inline double routed_layer_ms(const RoutedSplit& s, double copy_ms, double job_m
 
 /// Whether a routed read is expected to take less than a pass that copies every off-card expert in. All in milliseconds, summed over
 /// the layers: `split`, the link and the pool side by side; `card`, the card's work until the choices are back, or its upper bound
-/// from a pass (negative: neither yet, then taken as long as the split); `copies`, a pass's copies, which the card's work of a pass
-/// can hide behind but not shorten. On a link fast enough that the card's own work outlasts the copies this is never true.
-inline bool routed_pays(double split, double card, double copies) { return split + (card < 0 ? split : card) < copies; }
+/// from a pass (negative: neither yet, then taken as half the split); `pass`, what a pass's copies take (pass_over()). A routed
+/// read takes the split and the card's work one after the other; in a pass the card's work hides behind the copies. Where the
+/// card's own work outlasts a pass's copies this is never true.
+inline bool routed_pays(double split, double card, double pass) { return split + (card < 0 ? 0.5 * split : card) < pass; }
+
+/// A pass's copies take a little longer than their count at the link time probed at the start: this much, until a timed pass
+/// counts (pass_over()).
+inline constexpr double kPassOver = 1.1;
+
+/// What a pass takes over its copies at the probed time: the least `span` / `copies` of the timed passes so far (`over`, 0: none
+/// yet). A pass counts when its span is its copies and not the card's work: `card`, that pass's card work where a routed read
+/// has measured it (negative: not yet), is below the copies, and the span is less than a quarter over them and no more than a
+/// fifth under (a probe that another load held up reads too slow).
+inline double pass_over(double over, double span, double copies, double card) {
+    if (span <= 0 || copies <= 0 || card >= copies) return over;
+    const double r = span / copies;
+    if (r < 0.8 || r >= 1.25) return over;
+    return over > 0 ? std::min(over, r) : r;
+}
 
 }  // namespace basalt::models::mistral5

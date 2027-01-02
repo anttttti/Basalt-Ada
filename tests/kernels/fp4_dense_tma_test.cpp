@@ -695,6 +695,7 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&dyb, rb.size() * 2), "malloc dyb");
         uint16_t* drb = dev_copy(rb);
         float* drf = dev_copy(rf);
+        fd::quantize(dx, T, K, K, act, gs, nullptr);
         fd::product_bf16(dwg, dsc, R, K, act, gs, T, dyb, R, nullptr);
         fd::product(dwg, dsc, R, K, act, gs, T, drf, R, true, nullptr);
         fd::product_add_bf16(dwg, dsc, R, K, act, gs, T, drb, R, nullptr);

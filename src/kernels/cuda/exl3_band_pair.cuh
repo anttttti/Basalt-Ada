@@ -187,7 +187,12 @@ struct FastPairLaneWin {
             for (int j = 0; j < NW; ++j) w[j] = tile[idx[j]];
         }
     }
-    static __device__ __forceinline__ uint32_t ext(uint32_t v, int o) { return (v >> o) & kMask; }
+    static __device__ __forceinline__ uint32_t ext(uint32_t v, int o) {
+        if constexpr (W == 16) {
+            if (o == 8) return __byte_perm(v, 0u, 0x4421);
+        }
+        return (v >> o) & kMask;
+    }
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
         constexpr PairRow p = pair_row(N);
         constexpr uint32_t m1 = pair_mask1_rot3(p);
@@ -806,6 +811,7 @@ exl3_pair_bands_v8_kernel(PairV8Args a) {
 }
 
 // Device-planned band-pair multi-rate PAIR1 stage for exl3_expert_grouped_v8_dev (W16 and W18).
+// Not launched on sm_86 (exl3_kernels.cu: every device-planned grid takes the rows kernel there).
 template<int NWARP>
 __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs& a, unsigned bx, unsigned by,
                                                              float (*part)[NWARP][8][16],

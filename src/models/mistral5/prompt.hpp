@@ -4,7 +4,10 @@
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
 // card's from the tier, the others copied from the RAM tier, or read ahead from the pack file, into one or two staging
-// buffers. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down
+// buffers. GGUF experts run on the decode windows' products (prompt_iq.cpp) or, below sm_89 where a pass
+// copies whole layers in, on MMQ (prompt_iq_int8.cpp), and a second card can compute part of them (prompt_peer.cpp),
+// as it can for MXFP4 experts. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue,
+// which writes the down
 // product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
 // (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
@@ -17,6 +20,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +31,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/prompt_file_ring.hpp"
+#include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
@@ -60,11 +65,17 @@ struct ExpertBufs {
 /// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
 /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
 /// [n_latent] (or, with `rw`, weighted scatter-add directly into out [rows][n_latent]). The buffers hold max_pairs pairs
-/// (rows * n_used at least) and size the products' grids.
+/// (rows * n_used at least) and size the products' grids. [e0, e1) limits the call to those experts (e1 < 0: all). The call
+/// with e0 = 0 sorts the pairs; the calls for the later experts read that sort from the buffers, so they follow it with the
+/// same ids, rows and buffers. With `rebase` the caller has sorted, max_pairs is what the hidden rows hold, and they are
+/// counted from expert e0's first pair (the range's pairs must not be more).
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr);
+                     const float* rw = nullptr, int e0 = 0, int e1 = -1, bool rebase = false);
+
+/// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+inline uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
 class PromptPath {
 public:
@@ -93,14 +104,21 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// Slices plan their passes over `left` rows, the read's rows to go (these included).
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
     /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
-    int pass_cap() const { return (int) pass_streams_.size(); }
+    int pass_cap() const { return (int) chunks_.size(); }
+    /// The experts in slices: a pass of several chunks then runs each MoE block in two halves around experts_pass (every
+    /// chunk's choices and latents first), so that one copy of a slice serves every chunk.
+    bool sliced() const { return sliced_; }
+    /// The routed experts of MoE layer `l` for a sliced pass's `rows` rows, its chunks end to end (only the last one short),
+    /// from the latents and choices route() left for each.
+    void experts_pass(int l, int rows, cudaStream_t st);
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const { return kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
@@ -132,8 +150,11 @@ public:
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
-    /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
-    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
+    /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer, nor do the
+    /// experts of a layer native_experts() reads.
+    bool own_scan_bufs(int layer) const {
+        return own_scan_bufs_ && inp_alias_ && !routed_ && (layer < 0 || gguf_int8_ || m_.pack().experts[(size_t) layer].mxfp4());
+    }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
@@ -176,6 +197,10 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    /// Whether a second card computes part of this read's experts. experts() then leaves nothing in `out` that the caller needs:
+    /// the rows' normed latent sums come from experts_finish(), which waits for the second card and can follow the mixer and MLP.
+    bool peer_computes() const { return pr_.active; }
+    const float* experts_finish(int rows, const float* norm, float eps, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -188,7 +213,7 @@ public:
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
-    void judge_routed() { judged_rows_ = -1; }
+    void judge_routed() { judged_rows_ = -1, judged_copies_ = 0; }   // and a pass that is not judged is not set against an earlier read's copies
     /// The start's last step, after every buffer it cannot do without: the routed reads' host room. It stays, as the experts in RAM do,
     /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
     bool start_routed(std::string& err);
@@ -224,11 +249,23 @@ private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
+    // The layers whose formats the tensor cores do not read run on the decode windows' products, the chunk's pairs grouped by expert.
+    // With selective_ no text layer is MXFP4 and no pass stages whole layers: each layer copies in the experts its rows chose, a group in
+    // each half of the staging, those only the file holds read ahead while the group before computes.
+    void native_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    iq::Plan native_plan_;          // its groups, which queued copies may still read
+    bool selective_ = false;
+    uint8_t* chosen_pin_ = nullptr; // page-locked slots, a group's for each half, for the file's experts; null: from the mapped file
+    int64_t chosen_n_ = 0, chosen_copied_ = 0, chosen_file_ = 0;
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, cudaStream_t st, std::string& err);
+    bool issue(int u, int rows, cudaStream_t st, std::string& err);   // stage_units_[u]'s copies into its bank
+    void release_unit(int u, int rows, cudaStream_t st);
+    bool can_slice() const;
+    bool plan_slices(int64_t read, int& pass, std::string& err);   // rows_, slice_ and the pass's chunks for a sliced read
+    bool open_pass(int n);                                         // the other buffers of a sliced pass of n chunks
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
-    cudaError_t alloc_all();
+    cudaError_t alloc_all(int n);   // for passes of n sliced chunks (1: any other)
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -245,6 +282,7 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    int cap_ = kMaxChunk;               // the widest a fresh read tries: less after a sliced chunk's buffers did not allocate
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
@@ -255,6 +293,31 @@ private:
     ExpertBufs eb_;
     // MXFP4 experts below sm_89 (int8_experts): q8_1 rows of the latent and of H.
     void int8_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    // GGUF experts on MMQ (prompt_iq_int8.cpp) and the second card's MXFP4 products (prompt_peer.cpp): what a card's MMQ
+    // products work in
+    struct IqCard {
+        prefill::mmq::Context* mmq = nullptr;
+        int64_t pairs = 0;                         // the most a product takes
+        void *xq_lat = nullptr, *xq_h = nullptr;   // [pairs] q8_1 rows of the latents and of H
+        float* h = nullptr;                        // [pairs][n_ff_exp]
+        int32_t* bounds = nullptr;                 // [n_expert + 1] one product's
+        const int32_t* rows = nullptr;             // [pairs] 0, 1, 2, ..
+        const int32_t *tok = nullptr, *dst = nullptr;   // moe_sort's
+        const void* const *up = nullptr, *const *dn = nullptr;   // [n_expert] the layer's matrices
+    };
+    bool int8_reads_experts() const;
+    void load_products() const;
+    void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// `host`: iq_host_ints() page-locked ones, moe_sort's bounds first (read back already); the products' bounds go behind.
+    void iq_products(const IqCard& c, int l, const float* lat, int32_t* host, float* out, cudaStream_t st) const;
+    /// The second card's pairs of MXFP4 layer l in a block of rows: the int8 products on the q8_1 latent and hidden rows
+    /// (pr_.bounds, pr_.tok, pr_.dst hold the block's sort), the down product into pr_.out.
+    void mxfp4_products(int l, const float* lat, int rows, cudaStream_t st) const;
+    int iq_host_ints() const { return 4 * m_.geo().n_expert + 4; }
+    bool gguf_int8_ = false;        // every text layer's experts are GGUF ones and run there, whole layers copied in
+    int64_t iq_pairs_ = 0;          // the pairs whose H h_ holds
+    int32_t* iq_rows_ = nullptr;    // [iq_pairs_] 0, 1, 2, ..
+    int32_t* iq_host_ = nullptr;    // page-locked [iq_host_ints()]
     std::unique_ptr<prefill::mmq::Context> mmq_;
     void *xq_int8_ = nullptr, *xq_h_ = nullptr;
     // dense MXFP8 below sm_89 (dense_f16): the MLP's H, one slice of the rows and one of the expanded weights
@@ -269,7 +332,28 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;
+    int stage_n_ = 0;       // the experts a bank holds
+    // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
+    // slice_ experts off the card, one bank a slice. A layer's experts are then never all on the card, so the chunks of a pass
+    // cannot run them in turn: every chunk chooses its experts first, then each slice serves all their rows (experts_pass).
+    static constexpr int kSlice = 64, kMinSlice = 16;
+    static constexpr int kSlicedChunks = 48;   // the chunks of a sliced pass at most: they are narrow
+    int slice_ = kSlice;                       // halved where that saves a pass over the read, or for want of room
+    int planned_ = 0;                          // the rows the open sliced plan counted its passes over
+    int limit_ = kSlicedChunks;                // fewer chunks after a sliced pass's buffers did not allocate
+    ExpertBufs pass_eb_;                       // a sliced pass's sorted pairs, and its latents' MXFP8 planes
+    void* pass_xq_ = nullptr;
+    float* pass_out_ = nullptr;                // its experts' rows, chunk after chunk
+    int64_t hidden_ = 0;                       // the pairs its hidden rows hold at a time
+    std::vector<int32_t> bounds_h_;            // its sort's bounds, read back
+    uint64_t slices_bytes_ = 0;                // what it takes beside chunk 0's own buffers
+    bool sliced_ = false;
+    struct Unit {
+        int l, k0, k1;   // its layer and its experts [k0, k1) of ram_[l]
+        int e0, e1;      // the experts it multiplies (those on the card among them)
+    };
+    std::vector<Unit> stage_units_;       // in layer order; a whole layer each unless sliced_
+    std::vector<int> first_unit_;   // [n_moe + 1]
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
@@ -279,7 +363,7 @@ private:
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
     struct Staged {
-        int k;
+        int k;                    // its slot in its unit's bank
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
@@ -301,9 +385,52 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // One second card (prompt_peer.cpp), for packs of GGUF or MXFP4 experts: it computes the pairs of its homes and of part of
+    // each layer's page-locked RAM experts, which it stages over its own link two layers ahead, and one weighted partial row a
+    // token comes back through the host. Neither is staged on the main card.
+    struct PeerRun {
+        static constexpr int kBlock = 4096;    // the rows sorted at once on it
+        static constexpr int kPairs = 8192;    // the most pairs a GGUF product takes at once
+        bool enabled = false;                  // opened at init
+        bool active = false;                   // in this read
+        int dev = -1;
+        // on the second card: its products and its staging's copies; the parts are on the host; staging half [layer parity]'s
+        // copies landed, its last products done
+        cudaStream_t st = nullptr, copy = nullptr;
+        cudaEvent_t done = nullptr, copied[2] = {}, freed[2] = {};
+        // on the main card: the rows out and the parts in; the choices are split, the rows are on the host, the parts are here
+        cudaStream_t link = nullptr;
+        cudaEvent_t ready = nullptr, sent = nullptr, back = nullptr;
+        float *h_lat = nullptr, *h_rw = nullptr, *h_part = nullptr;   // page-locked, a chunk's rows
+        int32_t *h_ids = nullptr, *h_bounds = nullptr;                // and [kMaxChunk / kBlock][iq_host_ints()]
+        std::vector<void*> there;              // on the second card, for the session
+        std::unique_ptr<prefill::mmq::Context> mmq;
+        IqCard card;
+        float *lat = nullptr, *rw = nullptr, *part = nullptr, *out = nullptr;
+        int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr;
+        void* sort_scr = nullptr;
+        const void **up = nullptr, **dn = nullptr;   // [n_moe][n_expert] the experts it computes
+        uint8_t* map = nullptr;                // on the main card [n_moe][n_expert] 1: the second card computes the expert
+        int32_t *mine = nullptr, *theirs = nullptr;   // in alloc_all: [rows_ * n_used] the choices split
+        float *own = nullptr, *parts = nullptr;   // in alloc_all: [rows_][n_latent] each card's weighted partial rows
+        const float* weights = nullptr;        // the chunk's (route)
+        uint8_t* staging = nullptr;            // this read's, on the second card: [2][slots]
+        int slots = 0;
+        std::vector<std::vector<Staged>> ram;  // [moe layer] the RAM experts it stages, by slot
+    } pr_;
+    void open_peer_run();
+    void close_peer_run();
+    void open_peer_staging();
+    bool write_peer_tables(const std::vector<const void*>& up, const std::vector<const void*>& dn, const std::vector<uint8_t>& map);
+    void issue_peer(int l);
+    void start_peer();
+    void end_peer();
+    const int32_t* experts_peer(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st);
     // ---- the experts only the pack file holds (prompt_files.cpp); nothing of it is allocated without any
     struct FileCopies;
     void open_files();
+    void open_chosen();
+    uint64_t file_pins_left() const;
     void close_files();
     void read_files(int l);
     bool copy_files(int l, cudaStream_t st, std::string& err);
@@ -313,10 +440,17 @@ private:
     bool file_asked_ = false;                        // open_files() ran
     bool file_on_ = false;                           // the open staging has such experts and the ring to read them through
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
+    // In a sliced pass of several also what lives from a block's first half to its second: chunk s's part of one run of memory
+    // each for the latents [rows_][n_latent], choices and weights [rows_][n_used] and the experts' rows (else null: the work's own).
+    struct Chunk {
+        float* streams = nullptr;
+        int32_t* io = nullptr;
+        float *lat = nullptr, *rw = nullptr, *ex_rows = nullptr;
+        int32_t* ids = nullptr;
+    };
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
-    std::vector<float*> pass_streams_;
-    std::vector<int32_t*> pass_io_;
+    std::vector<Chunk> chunks_;
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
@@ -382,6 +516,7 @@ private:
     std::vector<int32_t> cnt_, chosen_, job_of_, order_;
     std::vector<char> quant_;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
+    LinkTimes probe_ms_;                            // the link's time an expert as probed at the start, with nothing beside it: a pass's copies
     LinkTimes copy_ms_;                             // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
     cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
     int link_timed_ = 0;                            // so many of them,
@@ -389,6 +524,10 @@ private:
     bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
+    double pass_span_ = 0, pass_over_ = 0;          // a timed pass not yet set against its copies (ms); pass_over() of those so far
+    int pass_span_rows_ = 0;                        // its rows
+    double judged_copies_ = 0;                      // the read just judged: its pass's copies at the probed time (ms); 0 once a pass took it
+    double pass_copies_ = 0, pass_span_copies_ = 0; // that count for the pass now timed, and for pass_span_
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,

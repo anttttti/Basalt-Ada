@@ -8,7 +8,9 @@
         [--nvfp4 [--dense-q6k]] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --legacy-pack --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into MISTRAL5_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -335,7 +337,7 @@ def convert(a) -> None:
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        arch.check_tensors({n: t for n, _, _, _, t in tensors}, kv)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -472,12 +474,16 @@ def convert(a) -> None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 if mtp_lost:
                     print(mtp_lost_note(a.sections_from), flush=True)
+                drafter_sections = {"dfly", "dflash2", "dflash2/data"}
+                if isinstance(base_meta.get("dflash2"), dict) and isinstance(base_meta["dflash2"].get("section"), str):
+                    if base_meta["dflash2"]["section"]:
+                        drafter_sections.add(base_meta["dflash2"]["section"])
                 for name in base.names():
                     if mtp_lost and name in MTP_LAYER_SECTIONS:
                         continue
                     # the block drafters (hy4flash's DFly 2, qwen4exp's DFlash 2) read the model's own hidden states and
                     # tokens, so a pack of the same model takes them as they are
-                    if name != "vision/text_vocab" and (name in ("dfly", "dflash2") or name.startswith(prefixes)):
+                    if name != "vision/text_vocab" and (name in drafter_sections or name.startswith(prefixes)):
                         off, size = base.section(name)
                         job.file(name, a.sections_from, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
@@ -625,6 +631,13 @@ def main():
                      or source_architecture(Path(a.gguf[0])) != "hy_v4_flash"):
         ap.error("--engram requires a Hy4.1-flash GSQ-RCO --gguf")
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    if a.legacy_pack:
+        from legacy_pack import add_legacy_pack
+        try:
+            add_legacy_pack(a, die)
+        except (ValueError, OSError, S.ConvertError) as e:
+            die(str(e))
+        return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

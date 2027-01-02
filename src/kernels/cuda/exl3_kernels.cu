@@ -275,7 +275,13 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
     auto launch_pair_dev = [&](const PairV8DevArgs& a) {
+#if BASALT_CUDA_CC == 86
+        // sm_86: the band-pair kernel's staged tile reads cost a decode window more than they save, so every grid
+        // takes the rows kernel (direct reads there)
+        const bool use_band_pair = false;
+#else
         const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
+#endif
         const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
         if (pair_v8_warps(a.n_in) == 4) launch_pair<4>(a, grid, use_band_pair, s);
         else launch_pair<5>(a, grid, use_band_pair, s);

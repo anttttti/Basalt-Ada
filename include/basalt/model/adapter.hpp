@@ -119,6 +119,7 @@ struct LoadRequest {
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;               ///< run the drafter the pack carries, if any
+    std::string drafter;              ///< --drafter: which of the pack's drafters (empty: the model's default)
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
@@ -503,12 +504,15 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots);
-    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
+    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its maximum size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
-    /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
+    /// bytes, possibly shorter at earlier positions) with the stream the session works on: the shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Exact bytes at every position, measurable before the destination has KV backing. Zero requests a per-position
+    /// running_state probe. Actual restores still require the destination regions to be backed.
+    virtual size_t fixed_running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s);
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

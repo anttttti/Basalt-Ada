@@ -65,6 +65,14 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// A prompt pass's choices ids [n] split by map [n_expert] (1: another card computes the expert): mine keeps the
+/// others and -1 there, theirs keeps those and -1 elsewhere.
+void prompt_split(const int32_t* ids, int n, const uint8_t* map, int32_t* mine, int32_t* theirs, void* stream);
+/// part[r] = sum_j rw[r][j] e[r * k + j] (j in slot order) over the row's slots with an id (k at most 16).
+void prompt_partial(const float* e, const int32_t* ids, const float* rw, int rows, int k, int width, float* part,
+                    void* stream);
+/// own[r] = rms(own[r] + part[r]) * norm: latent_combine of two cards' partial rows.
+void prompt_join(float* own, const float* part, int rows, int width, const float* norm, float eps, void* stream);
 /// Split the prompt router input in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
@@ -261,13 +269,58 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), or BF16 (the MTP block's).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2 };
-/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16.
+/// 128 values), BF16 (no cache of a session, only the parity tests), NVFP4 (E2M1 codes and an E4M3 scale per 16 values, of
+/// keys and values turned by the 256-point Hadamard transform), or K8v4 (FP8 keys beside NVFP4 values: rounding the keys to
+/// 4 bits costs the model far more than rounding the values, docs/precision/mistral5-kv4.md).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3, K8v4 = 4 };
+/// A format by the name --kv gives it.
+constexpr const char* kv_name(KvFmt f) {
+    switch (f) {
+        case KvFmt::Fp8: return "fp8";
+        case KvFmt::Int8: return "int8";
+        case KvFmt::Bf16: return "bf16";
+        case KvFmt::Nvfp4: return "nvfp4";
+        case KvFmt::K8v4: return "k8v4";
+    }
+    return "?";
+}
+/// The format of a row's keys, and of its values.
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
+constexpr KvFmt key_fmt(KvFmt f) { return f == KvFmt::K8v4 ? KvFmt::Fp8 : f; }
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr KvFmt value_fmt(KvFmt f) { return f == KvFmt::K8v4 ? KvFmt::Nvfp4 : f; }
+/// Bytes of one cached position. FP8, int8: key then value, a byte each of 256 values, then 4 fp32 scales (key's two,
+/// value's two). BF16: key then value. NVFP4: the key's codes (two to a byte, the even value low), the value's, then 16
+/// scale bytes of each. K8v4: the key's 256 bytes, the value's codes and 16 scale bytes, the key's two fp32 scales, 8 bytes unused.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t kv_row_bytes(KvFmt f) {
+    constexpr size_t D = kSdsaHeadDim;
+    return f == KvFmt::Bf16 ? 4 * D : f == KvFmt::Nvfp4 ? D + D / 8 : f == KvFmt::K8v4 ? D + D / 2 + D / 16 + 16 : 2 * D + 16;
+}
+/// The byte of a row where part 0 (key) or 1 (value) has its codes, and its scales.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t kv_codes_at(KvFmt f, int part) {
+    constexpr size_t D = kSdsaHeadDim;
+    if (part == 0) return 0;
+    return f == KvFmt::Bf16 ? 2 * D : f == KvFmt::Nvfp4 ? D / 2 : D;
+}
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t kv_scales_at(KvFmt f, int part) {
+    constexpr size_t D = kSdsaHeadDim;
+    if (f == KvFmt::Nvfp4) return D + (part ? D / 16 : 0);
+    if (f == KvFmt::K8v4) return D + D / 2 + (part ? 0 : D / 16);
+    return 2 * D + (part ? 8 : 0);
+}
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 

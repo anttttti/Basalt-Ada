@@ -3,6 +3,7 @@
 // radix top-k.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "kv_reference.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,6 +25,8 @@ using namespace basalt::models::mistral5;
 int g_fail = 0;
 
 void expect(bool ok, const char* what) { if (!ok) { std::printf("FAIL: %s\n", what); ++g_fail; } }
+// The larger of two errors. A NaN stays, so the tolerance check on the result fails.
+double worse(double worst, double err) { return std::isnan(worst) || worst >= err ? worst : err; }
 void ck(cudaError_t e, const char* what) { if (e != cudaSuccess) { std::printf("CUDA ERROR (%s): %s\n", what, cudaGetErrorString(e)); std::exit(1); } }
 std::vector<float> rnd(size_t n, float lo, float hi, unsigned seed) {
     std::mt19937 g(seed); std::uniform_real_distribution<float> d(lo, hi); std::vector<float> v(n);
@@ -49,7 +52,6 @@ float host_e4m3(uint8_t c) {
     const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
     return (float) (s ? -v : v);
 }
-float host_bf16(uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f = 0.f; std::memcpy(&f, &u, 4); return f; }
 
 std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     std::vector<std::pair<uint32_t, int32_t>> items((size_t) n);
@@ -582,10 +584,24 @@ void run_microbenches(cudaStream_t st) {
     int32_t* d_pos8k = dev(std::vector<int32_t>(4, 8191));
     bench("idx_topk rows=4 keys=8192", 100, 4.0 * 8192 * 4 * 2, [&] { idx_topk(d_sc, n_keys, d_pos8k, 4, kTop, 8192, d_sel, d_top_scr, st); });
     bench("idx_topk rows=4 keys=65536", 100, 4.0 * 65536 * 4 * 2, [&] { idx_topk(d_sc, n_keys, d_pos, 4, kTop, 65536, d_sel, d_top_scr, st); });
-    bench("sdsa_attend_q8_1 rows=1 nk=2048 fp8", 100, 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
-    bench("sdsa_attend_q8_1 rows=4 nk=2048 fp8", 100, 4.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 4, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
-    bench("sdsa_attend rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
-    bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+    std::vector<int32_t> all_keys((size_t) n_keys);
+    std::iota(all_keys.begin(), all_keys.end(), 0);
+    int32_t* d_all = dev(all_keys);
+    float* d_kv = dev(rnd((size_t) 1024 * 2 * kSdsaHeadDim, -2.f, 2.f, 405));
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Nvfp4, KvFmt::K8v4}) {   // the largest format's rows hold the others'
+        cache.fmt = fmt;
+        const double row = (double) kv_row_bytes(fmt);
+        const auto timed = [&](const char* what, int iters, double bytes, auto fn) {
+            bench((std::string(what) + " " + kv_name(fmt)).c_str(), iters, bytes, fn);
+        };
+        timed("kv_store rows=1", 100, row, [&] { kv_store(d_kv, d_kv + kSdsaHeadDim, 2 * kSdsaHeadDim, d_all, 1, cache, st); });
+        timed("kv_store rows=1024", 50, 1024 * row, [&] { kv_store(d_kv, d_kv + kSdsaHeadDim, 2 * kSdsaHeadDim, d_all, 1024, cache, st); });
+        timed("sdsa_attend_q8_1 rows=1 nk=2048", 100, 2048.0 * row, [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
+        timed("sdsa_attend_q8_1 rows=4 nk=2048", 100, 4 * 2048.0 * row, [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 4, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
+        timed("sdsa_attend rows=128 nk=2048", 50, 128 * 2048.0 * row, [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
+        timed("sdsa_attend_rows rows=128 nk=2048", 50, 128 * 2048.0 * row, [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+    }
+    cudaFree(d_all), cudaFree(d_kv);
 
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
@@ -618,16 +634,12 @@ void test_attend_stress(cudaStream_t st) {
     float *dbf = zeros<float>((size_t) kRows * 16 * kSdsaHeadDim);
     void* scr = zeros<uint8_t>(attn_scratch_bytes(kRows, 16, kTop, n_keys));
     int32_t *d_all = dev(all_pos), *d_qpos = dev(qpos), *d_sel = dev(sel_h);
-    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
+    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8, KvFmt::Nvfp4, KvFmt::K8v4}) {
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt)); const size_t rb = kv_row_bytes(fmt);
         auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb;
-            float sc[4];
-            std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
-            for (int d = 0; d < kSdsaHeadDim; ++d)
-                out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(row[part * kSdsaHeadDim + d]) : (double) (int8_t) row[part * kSdsaHeadDim + d]) * (double) sc[part * 2 + (d >= 128)];
+            kvref::read_part(hkv.data() + (size_t) key * rb, part, fmt, out_v);
         };
         for (int H : {8, 16}) {
             sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_qpos, d_sel, kRows, H, kTop, scale, c, dout, st);
@@ -654,8 +666,8 @@ void test_attend_stress(cudaStream_t st) {
                     for (int d = 0; d < kSdsaHeadDim; ++d) {
                         const double ref = acc[d] / sum; const size_t ii = ((size_t) r * H + h) * kSdsaHeadDim + d;
                         const double err = std::fabs((double) hr[ii] - ref);
-                        max_abs = std::max(max_abs, err); max_rel = std::max(max_rel, err / (nrm + 1e-3));
-                        bf_rel = std::max(bf_rel, std::fabs((double) hbf[ii] - ref) / (nrm + 1e-3));
+                        max_abs = worse(max_abs, err); max_rel = worse(max_rel, err / (nrm + 1e-3));
+                        bf_rel = worse(bf_rel, std::fabs((double) hbf[ii] - ref) / (nrm + 1e-3));
                     }
                 }
             }
@@ -663,7 +675,9 @@ void test_attend_stress(cudaStream_t st) {
             std::snprintf(msg, sizeof(msg), "sdsa_attend_rows stress (fmt=%d H=%d max_abs=%.2e max_rel=%.2e bf16_rel=%.2e)",
                           (int) fmt, H, max_abs, max_rel, bf_rel);
             std::printf("%s\n", msg);
-            expect(fmt == KvFmt::Int8 ? (max_rel < 5e-3) : (max_rel <= bf_rel && max_rel < 3e-2), msg);
+            // Beside NVFP4 values a query is rounded to fp16, which is most of the error on these large scores.
+            const bool f16_query = value_fmt(fmt) == KvFmt::Nvfp4;
+            expect(f16_query ? max_rel < 1.5e-2 : fmt == KvFmt::Int8 ? max_rel < 5e-3 : max_rel <= bf_rel && max_rel < 3e-2, msg);
         }
         cudaFree(c.kv);
     }

@@ -57,6 +57,7 @@ constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRowsMax = 8192;   // ... and of an MXFP8 shared expert: fuller waves of blocks
 constexpr int kMxfp8 = 46;          // ggml's MXFP8
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
+constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in jobs of up to MAXT rows
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
@@ -123,6 +124,8 @@ public:
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
+    bool plan_routed(int il, int T, const int32_t* ids, const float* x, const float* w, void* stream,
+                     std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
@@ -157,6 +160,20 @@ private:
             }
         }
     };
+
+    // Routing and share planned before shared() (plan_routed), consumed by the same layer's routed().
+    struct Pending {
+        bool active = false;
+        int il = -1, T = 0, buf = 0;
+        std::vector<std::vector<int32_t>> by;
+        std::vector<int> used;
+        std::unique_ptr<Share> share;
+        int32_t* map_h = nullptr;
+        struct FirstStage {
+            bool active = false;   // the main card's first launch was copied into stage_[launch_ & 1] by plan_routed
+        } first;
+    };
+    Pending pending_;
 
     // Orders the main stream behind the peer card's row copies when routed_stq leaves through an early return: the
     // weighted sum must not read rows the second card has not delivered yet. Analogous to Share::~Share().
@@ -248,7 +265,7 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
         int64_t blob_lo = 0, blob_hi = 0;
     };
-    Stage stage_[2];
+    Stage stage_[prefillp::kStqStages];
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -339,7 +356,32 @@ private:
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
+    /// A short read's CPU share: takes experts with few rows off the bus (prefillp::stq_cpu_take) and starts the CPU on them.
+    bool plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<uint8_t>& taken, Share& s,
+                        std::string& err);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
+    // BASALT_FFN_PROF=1: per-layer FFN breakdown (diagnostics only, guarded by the env var)
+    bool ffn_prof_ = false, ffn_ev_ok_ = false;
+    cudaEvent_t ffn_ev_[8] = {};
+    int prof_ram_ = 0, prof_take_ = 0, prof_peer_exp_ = 0, prof_main_exp_ = 0;
+    int64_t prof_cpu_rows_ = 0, prof_main_rows_ = 0, prof_peer_rows_ = 0;
+    double prof_main_bytes_ = 0.0;
+    // R0 probe (measurement only): the pinned staging bytes of this layer that `recent_` -- what stage_next() would
+    // stage -- would have covered. pred_ holds recent_[tl] as stage_next(il-1) would have read it, before this
+    // chunk's layer overwrote it; empty for a chunk's first layer, which no speculative copy can reach.
+    std::vector<int> pred_;                            // recent_[tl] as predicted, ascending expert ids
+    int pred_layer_ = -1;                              // the il pred_ was captured for, reset by chunk_layers()
+    int64_t prof_pred_hit_ = 0, prof_pred_total_ = 0;  // this layer's rows-weighted blob bytes, hit and total
+    void ffn_mark(int i, cudaStream_t st) {
+        if (!ffn_prof_ || !ffn_ev_ok_) return;
+        if (cudaEventRecord(ffn_ev_[i], st) != cudaSuccess) cudaGetLastError();
+    }
+    float ffn_ms(int a, int b) {
+        if (!ffn_prof_ || !ffn_ev_ok_) return 0.f;
+        float ms = 0.f;
+        if (cudaEventElapsedTime(&ms, ffn_ev_[a], ffn_ev_[b]) != cudaSuccess) { cudaGetLastError(); return 0.f; }
+        return ms;
+    }
 };
 
 }  // namespace basalt::models::deepseek41

@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/mistral5/dflash_taps.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
@@ -213,8 +214,11 @@ public:
         return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
-        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        // A wide lookup window may need the next KV page before a normal one would, and a wide window refused when its
+        // positions are backed ends the reply. So it is allowed only where that page plainly fits; nothing is mapped here.
+        if (max_lookup_window() <= max_window()) return 0;
+        const int64_t end = std::min<int64_t>(pos + w_.R, m_.context());
+        return end <= backed_ || page_fits(end) ? 0 : max_window();
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
@@ -223,7 +227,7 @@ public:
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }
     bool prompt_fold_with_company() const override { return true; }
-    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    int64_t prompt_fold_read_limit() const override { return read_from(); }
     bool prompt_fold_headless() const override { return true; }
     void between_requests() override;
     void end_prompt() override;
@@ -276,6 +280,9 @@ public:
                                   core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
+
+    // session_dflash.cpp: the kept rows' taps, before another window writes over them
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -351,6 +358,10 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
+    /// Whether the page in front of `positions` plainly fits: room in the KV pool, and on each card the experts' free
+    /// floor left after it. Read only; ensure() may still release copies or shrink the tier for it, as it would for a
+    /// normal window there.
+    bool page_fits(int64_t positions) const;
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
@@ -375,8 +386,9 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    /// `half` of a sliced pass's MoE block: 1 its choices and latents, 2 from the merge of the routed experts on.
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
-              int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {});
+              int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {}, int half = 0);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -385,15 +397,19 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
+    /// `choose`: a prompt chunk's choices and latents only, its experts run with the pass's (PromptPath::experts_pass).
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool choose = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    /// The same for the rows still to read before a pass begins; a pass under way takes a shorter tail along (chunk_from()).
+    int read_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
-    /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+    /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer, a sliced
+    /// pass takes up to `left`, the rows to go).
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
@@ -413,6 +429,26 @@ private:
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
+
+    // session_dflash.cpp: the block drafter, in the MTP block's place
+    /// The rows of a body call it taps: rows [row0, row0 + rows) to `to` on (null: none).
+    struct Taps {
+        uint16_t* to = nullptr;
+        int row0 = 0, rows = 0;
+    };
+    /// The rows' normed read `x` before sublayer `layer` ([rows][E] FP32, or BF16 with `bf16`) into its slot of the taps,
+    /// when it has one.
+    void tap(const Taps& t, int layer, const void* x, bool bf16 = false);
+    /// The first kept[i] rows of each session's last window into its rings. The windows share the taps: a session whose rows
+    /// another window's have replaced is passed over (its context starts over at its next draft), as is one already kept.
+    bool dflash_keep(Session* const* ss, const int* kept, int count, std::string& err);
+    /// The same for the last window of a read, every row of which stays: before another session's window takes the taps.
+    bool dflash_keep_read(std::string& err);
+    /// The checks before a block of `n` drafts at `pos` (the state settled to pos): the drafts it can make (0: none).
+    model::Result dflash_ready(int64_t pos, int& n);
+    model::Result dflash_begin(int32_t anchor, int64_t pos, int n);
+    model::Result dflash_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    model::Result dflash_end(int32_t* ids, float* conf, int max_n, int& n);
 
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the
     // session's own members)
@@ -542,9 +578,13 @@ private:
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
+    uint64_t win_taps_ = 0;                  // its count among the windows that wrote the block drafter's taps
+    uint64_t kept_taps_ = 0;                 // the last of them whose rows went into the rings
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
+    DflashState dfs_;                        // the block drafter's rings and what they hold
+    Taps taps_;                              // the rows it taps of the prompt chunk in hand
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

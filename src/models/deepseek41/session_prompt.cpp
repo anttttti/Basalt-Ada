@@ -19,6 +19,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
+        call_tokens_ = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
@@ -44,18 +45,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                // the CPU share makes a short chunk cheap enough to pay for the lending from fewer tokens
+                const auto windows = [&]() -> model::Result {
+                    if (step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
+                    in_prompt_ = false;
+                    return {model::Status::Error, err};
+                };
+                if (r.n_tokens < (m_.cpu_share() ? kStepTailTokens : step_tail)) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
                     } else {
                         close_prompt_path(/*reset_prompt=*/!r.more);
                     }
-                    if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                        in_prompt_ = false;
-                        return {model::Status::Error, err};
-                    }
-                    return {};
+                    return windows();
                 }
                 err.clear();
                 short_prompt_ = false;
@@ -63,7 +66,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        if (r.n_tokens >= step_tail) return prompt_no_room(err);
+                        err.clear();
+                        close_prompt_path(/*reset_prompt=*/!r.more);   // gives the lent memory back first
+                        return windows();
+                    }
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
@@ -324,10 +332,13 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
-    // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
-    // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
-    // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+    // A short read keeps its reusable short-chunk workspace, and a read LONGER than one short chunk is
+    // still planned as ONE chunk when the room beside the tier holds its workspaces: the tail of a few
+    // hundred tokens must not open a second chunk and pay the per-layer host round-trips all over again
+    // (measured here: a second chunk costs what the first one costs, ~0.7 s of pure overhead). Asking is
+    // safe - plan_chunk() answers with a smaller chunk when the memory says no - and a read shorter than
+    // the short chunk keeps asking for exactly kShortChunk, so its workspaces stay warm between reads.
+    int plan_t = beside ? std::max(prefillp::kShortChunk, tokens) : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
@@ -337,11 +348,22 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    basalt::log::info("basalt deepseek41", "FIT tokens=%d free=%.2fGiB margin=%.2fGiB floor=%.2fGiB chunk8192=%.2fGiB chunk16384=%.2fGiB ahead=%.2fGiB n_embd=%lld n_used=%lld n_ff=%lld blob=%llu attn_fixed=%llu attn_tok=%llu engram_cols=%lld engram_row=%llu fit=%d",
+        tokens, free_b/1073741824.0, margin/1073741824.0, floor_b/1073741824.0,
+        prefillp::chunk_bytes(d,8192,tokens)/1073741824.0, prefillp::chunk_bytes(d,16384,tokens)/1073741824.0,
+        prefillp::ahead_bytes(d)/1073741824.0, (long long)d.n_embd, (long long)d.n_used, (long long)d.n_ff_exp,
+        (unsigned long long)d.expert_blob_bytes, (unsigned long long)d.attn_fixed_bytes, (unsigned long long)d.attn_token_bytes,
+        (long long)d.engram_cols, (unsigned long long)d.engram_row_bytes, fit.chunk);
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    // the rest of a long read rides with its full chunks when one workspace that much larger fits
+    if (const int ride = ride_chunk(tokens);
+        ride && fit.chunk == prefillp::kMaxChunk && prefillp::chunk_bytes(d, ride, tokens) + margin <= free_b &&
+        m_.prompt_host().reserve_engram(prefillp::kMaxChunk + prefillp::kRideRows))
+        fit.chunk = ride;
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = cap > prefillp::kMaxChunk ? prefillp::kMaxChunk : cap / 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
@@ -364,16 +386,27 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         prefill_.reset();
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
-        if (retained) return false;
+        if (retained && cap <= prefillp::kMaxChunk) return false;
     }
+    cudaGetLastError();   // decode windows may follow on this thread
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
+}
+
+// prefillp::ride_chunk for this session: none for a call that holds no chunk over kMaxChunk, for a split run, nor
+// beside a second card's experts (its buffers hold kMaxChunk rows).
+int Session::ride_chunk(int tokens) const {
+    if (split_ || call_tokens_ <= prefillp::kMaxChunk) return 0;
+    std::string e;
+    const core::ExpertTier* t = ops_->expert_tier(e);
+    return t && t->peer() ? 0 : prefillp::ride_chunk(tokens);
 }
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+    if (const int ride = ride_chunk(tokens)) c = ride;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 

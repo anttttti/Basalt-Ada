@@ -34,6 +34,15 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+A DFlash 2 block drafter ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2))
+joins the pack as its `dflash2` section, 0.51 GiB ([model file](../model-file/mistral5.md#dflash-2-drafter)):
+
+```sh
+python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
+A start drafts with it under `--drafter dflash2`; without the flag the MTP block drafts.
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -55,7 +64,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own, the same head; it chains up to three drafts. With `--drafter dflash2` the pack's DFlash 2 block
+  drafter takes its place on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft
+  head, the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
+  (10 MiB). A saved state carries them, so a conversation read back from the cache drafts on as before. Tensor mode
+  refuses it.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -79,8 +92,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
   both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
-  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
-  the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
+  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. A pass's copies count at the
+  link time measured at the start, and what a timed pass took over that. Until a read was routed the engine has only a
+  pass's time to go by, which holds the copies too, so it counts no more of it than half the routed read's own split.
   A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
   its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
@@ -93,7 +107,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
-- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
+  When even a 512-row chunk does not fit beside two layers' staging, the read runs as decode windows. With
+  `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)) it stays in chunks where slices fit: on
+  one card, with MXFP4 experts, more than 64 of a layer's off the card and no VRAM lent out, each layer's experts are staged and multiplied
+  in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
+  copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
+  with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
+  A card that starts without room for two layers' staging reads up to 1,024 rows as windows then: a sweep over the experts costs more.
+- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens or more verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
@@ -125,26 +146,26 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   error. On Linux these reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache
   every expert left in the file. A start with the free RAM to keep the whole file
   cached computes these experts from there instead.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
-  the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
-  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
-  sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
-  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
-  returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-  When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
-  the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
-  elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
-  hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
-  conversation when no borrowable copies remain;
-  16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
+- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card two
+  layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed, otherwise
+  through a page-locked host buffer. With GGUF experts below sm_89, one peer without direct copies computes its experts, and
+  part of the pinned RAM experts, itself while the main card runs the mixer and the shared MLP; it keeps 384 MiB free. When
+  direct peer copies are active, staging uses `cudaMalloc` memory outside the borrowed arena when free memory above the tier
+  floor allows it, falling back to the borrowed arena when memory is tight. The expert hidden rows reuse the mixer's
+  projection buffer, and DeltaProduct and sparse attention share scratch because only one runs in each block. The buffers and
+  staging can borrow VRAM from cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot
+  fit, the engine returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs
+  a warning. When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging
+  of the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and elastic KV growth
+  tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already hold), shrinking cached
+  copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a conversation when no borrowable copies
+  remain; 16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
-  exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
-  For text-only loads with one GPU and one running slot, if even two layers of staging cannot fit after loading the weights,
-  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
-  The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
-  because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
+  exactly. A card holding only copies keeps no such room: a prompt borrows the copies. For text-only loads with one GPU and
+  one running slot, if even two layers of staging cannot fit after loading the weights, the planner skips the prompt reserve
+  and can keep expert homes for decode. Prompts then use decode windows. The context budget and VRAM floor still apply. With
+  `--vision dynamic`, the planner keeps the staging reserve because the image encoder can borrow VRAM from expert copies but
+  cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
   server saves the prefix through the newline before a final line of 4 to 64 tokens that contains `?` or starts
@@ -161,9 +182,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With any number of slots on one card,
+  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 5.9 KiB a position:
+  16,384 positions 95 MiB, 262,144 positions 1.5 GiB, 1,048,576 positions 5.9 GiB, besides 201 MiB of state a slot.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8; the MTP block's stay FP8.
+  Two opt-in formats store less, in the MTP block too: `--kv k8v4` takes the values to 4-bit NVFP4 and leaves the keys FP8
+  (416 bytes a row, 1.2 GiB at 262,144 positions), `--kv nvfp4` stores both as NVFP4 (288 bytes, 0.95 GiB). The indexer rows
+  keep their format in every case. [What the rounding costs](../precision/mistral5-kv4.md). With any number of slots on one card,
   or one slot beside a peer or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
@@ -284,7 +308,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
+  and not loaded. With one slot and three drafts or more, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
@@ -293,7 +317,11 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+  With `--drafter dflash2` the default is 16, its whole block; with one slot greedy lookup goes past it as above, and
+  `--gpu-plan` and the start's `block drafter` line count its memory.
+- `--drafter mtp|dflash2`: the MTP block (default) or the pack's DFlash 2 drafter, which takes longer drafts of text that is
+  easy to foresee (code, tables, edits) and fewer of free text.
+- `--kv fp8|int8|k8v4|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

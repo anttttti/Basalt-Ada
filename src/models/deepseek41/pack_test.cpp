@@ -454,11 +454,11 @@ int main() {
              {"blk.0.exp_probs_b_vl.bias", 8, "expected F32 (type 0)"},
              {"output_norm.weight", 8, "expected F32 (type 0)"},
              {"blk.0.ffn_gate_inp.weight", 8, "expected F32 (type 0) or BF16 (type 30)"},
-             {"blk.0.attn_compressor_kv.weight", 8, "expected BF16 (type 30)"},
-             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30)"},
-             {"blk.0.indexer.attn_k.weight", 8, "expected BF16 (type 30)"},
-             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30)"},
-             {"blk.0.indexer.proj.weight", 8, "expected BF16 (type 30)"},
+             {"blk.0.attn_compressor_kv.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_k.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.proj.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
          }) {
         Spec sp;
         sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
@@ -497,6 +497,48 @@ int main() {
             check(f32_range_is_bf16(-1, 0, 16, exact, err) && !exact, "negative fd returns exact=false");
             basalt::platform::close_fd(fd);
         }
+    }
+
+    // validate_mmq_expert_layer: uniform layers, per-expert uniform layers, unsupported per-expert types, mixed types, malformed tables
+    {
+        auto mock_fits = [](int t, int64_t rows) { return (t == 12 || t == 14) && rows > 0; };
+        std::string verr;
+
+        ExpertLayer uniform;
+        uniform.gu_type = 12;
+        uniform.d_type = 14;
+        check(validate_mmq_expert_layer(uniform, 0, 2304, 5120, mock_fits, verr), "uniform MMQ layer accepted");
+
+        ExpertLayer bad_uniform = uniform;
+        bad_uniform.d_type = 99;
+        check(!validate_mmq_expert_layer(bad_uniform, 3, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 3") != std::string::npos,
+              "unsupported uniform MMQ layer rejected");
+
+        ExpertLayer per_ok = uniform;
+        per_ok.expert_gu_type = {12, 12, 12};
+        per_ok.expert_d_type = {14, 14, 14};
+        per_ok.expert_bytes = {64, 64, 64};
+        per_ok.expert_off = {0, 64, 128};
+        check(validate_mmq_expert_layer(per_ok, 1, 2304, 5120, mock_fits, verr), "matching per-expert MMQ layer accepted");
+
+        ExpertLayer per_unsup = per_ok;
+        per_unsup.expert_gu_type[2] = 99;
+        check(!validate_mmq_expert_layer(per_unsup, 4, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 4 expert 2") != std::string::npos,
+              "unsupported per-expert MMQ type rejected");
+
+        ExpertLayer per_mixed = per_ok;
+        per_mixed.expert_d_type[1] = 12;
+        check(!validate_mmq_expert_layer(per_mixed, 5, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 5 expert 1") != std::string::npos && verr.find("mixed") != std::string::npos,
+              "mixed per-expert MMQ format rejected");
+
+        ExpertLayer per_malformed = per_ok;
+        per_malformed.expert_d_type.pop_back();
+        check(!validate_mmq_expert_layer(per_malformed, 6, 2304, 5120, mock_fits, verr) &&
+                  verr.find("malformed") != std::string::npos,
+              "malformed per-expert MMQ table rejected");
     }
 
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");

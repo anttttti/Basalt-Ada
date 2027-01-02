@@ -36,6 +36,10 @@ bool PromptPath::routed_pins_left(uint64_t& left) const {
 void PromptPath::routed_measure() {
     const Geometry& g = m_.geo();
     if (!m_.tier()) return;
+    if (selective_) {
+        basalt::log::info("basalt mistral5", "prompt path: every read copies in the experts its rows choose");
+        return;
+    }
     if (const char* why = m_.tier()->all_on_main() ? "the start holds every expert on the card" : routed_unfit()) {
         basalt::log::info("basalt mistral5", "prompt path: no routed reads (%s), every read copies all off-card experts in", why);
         return;
@@ -69,6 +73,7 @@ void PromptPath::routed_measure() {
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
+        probe_ms_ = copy_ms_;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
     } else {
         cudaGetLastError();
@@ -134,7 +139,9 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : off; }
+int PromptPath::stage_of(int off) const {
+    return routed_ ? std::min(off, kRoutedStage) : sliced_ ? std::min(off, slice_) : selective_ ? std::min(off, iq::kGroup) : off;
+}
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);
 // a layer the driver did not page-lock is one too (experts_routed). The split follows measured times and with it which experts the CPU
@@ -148,6 +155,7 @@ const char* PromptPath::routed_unfit() const {
     if (m_.flags().reproducible || m_.flags().diag_tier_frozen) return "the text has to repeat";
     if (m_.vram_loan()) return "the prompt's buffers are lent out";   // the staging is one layer's then, a routed read copies into two
     const Geometry& g = m_.geo();
+    if (!all_mxfp4(m_.pack().experts, g.n_moe)) return "a layer's experts are not MXFP4";
     for (int l = 0; l < g.n_moe; ++l)
         for (int e = 0; e < g.n_expert; ++e)
             if (!tier->locate(l, e).dev && !tier->ram_blob(l, e)) return "not every expert off the card is in RAM";
@@ -156,7 +164,7 @@ const char* PromptPath::routed_unfit() const {
 
 bool PromptPath::routed_pays(int rows) {
     if (rows == judged_rows_) return judged_;
-    judged_rows_ = rows, judged_ = false;
+    judged_rows_ = rows, judged_ = false, judged_copies_ = 0;
     if (rows < 1 || rows > kMaxChunk || !acts_ || !routed_fits()) return false;   // acts_: the room is open
     const Geometry& g = m_.geo();
     const core::ExpertTier* tier = m_.tier();
@@ -167,6 +175,7 @@ bool PromptPath::routed_pays(int rows) {
         } else if (ms > 0) {
             const double each = (double) ms / timed_rows_ / g.n_moe;
             pass_ms_ = pass_ms_ > 0 ? std::min(pass_ms_, each) : each;
+            pass_span_ = ms, pass_span_rows_ = timed_rows_, pass_span_copies_ = pass_copies_;
         }
         timed_rows_ = 0;
     }
@@ -177,25 +186,43 @@ bool PromptPath::routed_pays(int rows) {
         job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
-    double split = 0, copies = 0;
+    double split = 0, copies = 0, probed = 0;
     for (int l = 0; l < g.n_moe; ++l) {
         int n = 0;
         bool locked = true;   // the driver page-locks whole layers
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, sliced_ ? stage_n_ : kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
         split += routed_layer_ms(s, copy_ms, job_ms_);
-        copies += n * copy_ms;
+        // a pass's copies have the link to themselves; a routed read's (copy_ms) share the host's memory with the pool at work
+        probed += n * probe_ms_.of(locked);
+        copies += n * std::min(probe_ms_.of(locked), copy_ms);
     }
     // a few rows cost more each than many: a pass's time bounds the reads longer than the routed ones before
     double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
-    judged_ = mistral5::routed_pays(split, card, copies);
-    // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
-    // they measured fades a little with each read they refuse, and one is tried again.
-    if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
+    // before the first routed read a pass is all there is to go by, and a short pass's time is mostly its copies
+    if (card_rows_ <= 0 && card > 0.5 * split) card = -1;
+    if (pass_span_ > 0) {
+        const double its_card = card_rows_ > 0 ? card_ms_ / card_rows_ * pass_span_rows_ * g.n_moe : -1;
+        // against that pass's own copies, as its judgement counted them
+        pass_over_ = mistral5::pass_over(pass_over_, pass_span_, pass_span_copies_, its_card);
+        pass_span_ = 0;
+    }
+    // what a timed pass took is over the probed time, so it goes with that; until one counts, a link re-timed faster than probed
+    // is believed
+    judged_copies_ = probed;
+    judged_ = mistral5::routed_pays(split, card, pass_over_ > 0 ? probed * pass_over_ : copies * kPassOver);
+    // Only routed reads measure the pool, the card's part and the link beside the pool. One that another load held up would keep
+    // every later read out, so what they measured fades a little with each read they refuse (the link's time down to the probed
+    // one), and one is tried again.
+    if (!judged_ && card_rows_ > 0) {
+        job_ms_ *= 0.99, card_ms_ *= 0.99;
+        copy_ms_.locked = std::max(std::min(probe_ms_.locked, copy_ms_.locked), 0.99 * copy_ms_.locked);
+        copy_ms_.held = std::max(std::min(probe_ms_.held, copy_ms_.held), 0.99 * copy_ms_.held);
+    }
     return judged_;
 }
 
@@ -224,7 +251,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
-    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
+    const bool pass = !staging_ || (!small_ && (selective_ || boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
     const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again

@@ -67,7 +67,7 @@ reads the archive's `data/bench`.
 
 Build from a clean checkout with Docker. The image includes the engine, server, Python environment, cuBLAS and FFmpeg
 runtime libraries. Building needs no GPU. To run it, install the NVIDIA container runtime and a compatible host driver.
-The default target is sm_120 on x86-64 and sm_121 on Arm64.
+The default target is sm_86 (Ampere RTX 30-series / RTX A-series); pass `--build-arg CUDA_ARCH=80` for A100/A30 or `--build-arg CUDA_ARCH=89` for Ada.
 
 ```sh
 docker build -t basalt .

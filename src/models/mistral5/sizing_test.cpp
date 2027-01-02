@@ -65,6 +65,19 @@ int main() {
     const uint64_t cell = cell_bytes(g, KvFmt::Fp8, false);
     const uint64_t tail = cell * (uint64_t) (context - kDefaultContext);
 
+    // A position of one attention layer and the MTP block's: a K/V row of each and an indexer row, each padded to 16 bytes.
+    const struct {
+        KvFmt fmt;
+        uint64_t row, mtp_row;
+    } rows[] = {{KvFmt::Fp8, 528, 528}, {KvFmt::Int8, 528, 528}, {KvFmt::K8v4, 416, 416}, {KvFmt::Nvfp4, 288, 288}};
+    const uint64_t index = 144;
+    for (const auto& r : rows) {
+        CHECK(cell_bytes(g, r.fmt, false) == r.row + index);
+        CHECK(cell_bytes(g, r.fmt, true) == r.row + r.mtp_row + 2 * index);
+        CHECK(kv_named(kv_name(r.fmt)) == r.fmt);
+    }
+    CHECK(!kv_named("fp4") && !kv_named(""));
+
     // The shared pool lends its unbacked tail with either one or two slots on one card.
     const Sizing two = size_start(g, KvFmt::Fp8, false, 0, context, request(2), {}, 0);
     CHECK(two.slots == 2);

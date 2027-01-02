@@ -87,8 +87,37 @@ int main() {
     check(!pays(16384, 0.068, 292, -1), "fast link: a full chunk is not tried unmeasured");
     check(!pays(16384, 0.068, 292, 0.002), "fast link: nor when the card's time is known");
     check(pays(256, 0.068, 292, 0.002), "fast link: a short read still pays");
-    check(!pays(512, 0.068, 292, -1) && pays(512, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try one");
-    check(!routed_pays(0, 5, 5), "the card's own work outlasts the copies: never");
+    check(pays(512, 0.068, 292, -1) && !pays(1024, 0.068, 292, -1), "fast link: unmeasured, half a thousand rows are tried and a thousand are not");
+    check(pays(1024, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try them");
+    check(pays(1024, 0.17, 329, -1) && !pays(4096, 0.17, 329, -1), "a link between the two: a short first read is tried, a long one not");
+    check(!routed_pays(0.1, 5, 5) && !routed_pays(0.1, 50, 5), "the card's own work outlasts the copies: never");
+    check(routed_pays(2.5, 2, 5) && !routed_pays(3.5, 2, 5), "a routed read takes the split and the card's work one after the other");
+    check(routed_pays(3, -1, 5) && !routed_pays(3.5, -1, 5), "an unmeasured card counts as half the split");
+    // what a pass took over its copies: the least of the passes whose span was their copies
+    check(pass_over(0, 0, 1590, -1) == 0 && pass_over(1.12, 0, 1590, -1) == 1.12, "no timed pass: as it was");
+    check(near(pass_over(0, 1749, 1590, 400), 1.1) && near(pass_over(1.03, 1749, 1590, 400), 1.03) && near(pass_over(1.2, 1749, 1590, 400), 1.1), "the least so far");
+    check(pass_over(0, 2875, 1590, 2814) == 0 && pass_over(0, 2212, 1590, -1) == 0, "a pass the card's work outlasted does not count, measured or not");
+    check(pass_over(0, 1800, 1590, 1650) == 0 && near(pass_over(0, 1800, 1590, -1), 1800. / 1590), "nor one whose card work is known to be over its copies, though its span is near them");
+    check(near(pass_over(1.1, 1500, 1590, 400), 1500. / 1590) && pass_over(1.1, 1200, 1590, 400) == 1.1, "a probe read too slow is put right, a span far under its copies is not believed");
+    // a link whose copies take 0.45 ms beside the pool at work and 0.17 ms alone, choices that fall on few experts, the busiest
+    // of them on the card: what a pass's copies are priced at decides the reads between 2K and 6K rows
+    const auto few_pays = [&](int n, double pass_copy_ms) {
+        constexpr int OFF = 329;
+        RoutedChoices c;
+        c.open(1, NE, K);
+        std::vector<uint8_t> o(NE, 0);
+        std::fill(o.end() - OFF, o.end(), (uint8_t) 1);
+        std::vector<int> few(NE);
+        double sum = 0;
+        for (int e = 0; e < NE; ++e) sum += 1.0 / (e + 8);
+        for (int e = 0; e < NE; ++e) few[(size_t) e] = (int) (4096.0 * K / (e + 8) / sum);
+        c.saw(0, few, 4096);
+        const RoutedSplit s = c.expect(0, o.data(), n, 256, JOB, 0.45, 0.1);
+        return routed_pays(std::max(s.copies * 0.45, s.pool_units * 0.1), 0.005 * n, OFF * pass_copy_ms);
+    };
+    check(few_pays(1024, 0.17) && few_pays(2048, 0.17), "a pass's copies at the link's own time: short reads pay");
+    check(!few_pays(4096, 0.17) && !few_pays(6144, 0.17) && !few_pays(12288, 0.17), "and longer ones do not,");
+    check(few_pays(4096, 0.45) && few_pays(6144, 0.45), "as they would at the time of a routed read's copies");
 
     // a time that a hold-up made far too long is measured again, also where it leaves the link or the pool next to nothing
     std::vector<int> falling(NE), first(NE);

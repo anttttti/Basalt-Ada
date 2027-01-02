@@ -222,6 +222,11 @@ void Engine::warm_prompt_path(Session& s) {
     const auto pass = [&](int64_t& n) {
         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
         if (slot_room_wanted(0, n) > 0) return false;
+        // The pass's kernels still launch on the card: below the floor for what may stay free, the launch OOMs. The
+        // pass releases what it borrows, so it need not fit above the whole reserve (requests borrow the same way).
+        size_t fb = 0, tb = 0;
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess &&
+            (int64_t) fb < ((int64_t) vram_floor_mib() << 20)) return false;
         std::vector<int32_t> ids((size_t) n);
         uint32_t x = 12345u;
         for (int32_t& t : ids) {   // a small band of ordinary ids: the PLE rows stay in a few pages
@@ -250,7 +255,11 @@ void Engine::warm_prompt_path(Session& s) {
     int64_t small = basalt::model::flag_default::short_read + 2;
     const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
                               o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
+    // Where a read of several chunks will lend (its buffers do not fit beside its headroom), the first pass lends too:
+    // the loan is then warm for it.  The second pass warms the buffers a single chunk keeps for itself.
+    warm_loan = own_chunk_shortfall(chunk, 2 * chunk).value_or(0) > 0;
     const bool a = pass(n1);
+    warm_loan = false;
     const bool b = pass(n2);
     drive.d.usage = usage;
     cudaDeviceSynchronize();

@@ -9,6 +9,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
@@ -84,11 +85,23 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
 // The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
 constexpr int kMxfp4 = 39;
 
+// The compressor and indexer kernels read these projections as BF16 (pack.cpp lets them arrive as BF16 or Q8_0,
+// which the loader dequantizes to BF16 as it loads).
+bool bf16_kernel_tensor(const std::string& name) {
+    for (const char* suffix : {".attn_compressor_kv.weight", ".attn_compressor_gate.weight",
+                               ".indexer.attn_k.weight", ".indexer.attn_q_b.weight", ".indexer.proj.weight"}) {
+        const size_t n = std::strlen(suffix);
+        if (name.size() >= n && name.compare(name.size() - n, n, suffix) == 0) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
+    if (bf16_kernel_tensor(name) && t.type == 8) return core::conv_out_bytes(core::Conv::Q8_0ToBf16, t.bytes);
     return t.bytes;
 }
 
@@ -156,6 +169,22 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             d.type = 30;
             d.bytes = t.bytes / 2;
         }
+        // a Q8_0 compressor/indexer projection is dequantized to BF16 as it loads (pack.cpp allows both types)
+        const bool dequant_q8 = !narrow_router && bf16_kernel_tensor(name) && t.type == 8;
+        if (dequant_q8) {
+            // Q8_0 is 34 bytes per 32 values: the payload must cover the whole declared matrix, not merely
+            // end on a block boundary (a tensor one block short would leave the BF16 buffer short).
+            uint64_t numel = 1;
+            for (uint64_t d : t.shape) numel *= d;
+            if (numel % 32 != 0 || t.bytes != numel / 32 * 34) {
+                err = "incomplete Q8_0 blocks in " + name;
+                return false;
+            }
+        }
+        if (dequant_q8) {
+            d.type = 30;
+            d.bytes = core::conv_out_bytes(core::Conv::Q8_0ToBf16, t.bytes);
+        }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
@@ -170,7 +199,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
+        it.conv = narrow_router ? core::Conv::Bf16High : dequant_q8 ? core::Conv::Q8_0ToBf16 : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -363,6 +392,25 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         sp.max_blob_bytes = max_stq_blob;
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
     }
+    // Leave peer headroom for WDDM shared host VMM when default peer reserves would cap the RAM expert tier.
+    if (cards() == 1 && gpus_.cards.size() == 2 && !tiers_.peer_reserve_given && tiers_.peer_reserves_mib.empty() &&
+        tiers_.peer_reserve_mib == model::flag_default::peer_reserve_mib && !tiers_.resident_budget &&
+        diag_tier_ram_ < 0) {
+        uint64_t unit = 0, bytes = 0;
+        for (int l = lo; l < lo + n; ++l) {
+            const ExpertLayer& e = pack_.experts[(size_t) l];
+            unit += e.blob_bytes;
+            bytes += e.total_bytes(g.n_expert);
+        }
+        bytes += unit;   // one swap spare per layer
+        const uint64_t base_reserve = ((uint64_t) tiers_.peer_reserve_mib << 20) + s.peer_prefill_reserve_bytes;
+        const uint64_t extra = core::host_vmm_peer_reserve(gpus_.cards[1].device, base_reserve, bytes, unit);
+        if (extra) {
+            s.peer_prefill_reserve_bytes += extra;
+            basalt::log::info(s.area.c_str(), "peer headroom for host VMM: %.1f MiB extra",
+                              (double) extra / (1024.0 * 1024.0));
+        }
+    }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
@@ -417,6 +465,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 
@@ -853,7 +902,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
+    // the KV pool: what the weights and the session leave each card above the reserve and one chunk's prompt
     // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
     // way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
@@ -867,9 +916,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+        kv_pool_[(size_t) c].pool.set_budget(prefillp::pool_budget(prompt_dims(), free_b, (uint64_t) tiers_.vram_reserve_mib << 20,
+                                                                   kv_floor_shape(c).plan.conv(context())));
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
