@@ -85,9 +85,9 @@ struct WindowRows {
     // host, on the first card's: the drafter's feature rows on their way to it
     float *h_feat = nullptr, *h_dfeat = nullptr;
     // BASALT_DECODE_GRAPH (M1): the batch windows' head graphs, one vector of per-layer execs per composition key.
-    // The key is what a capture bakes: the segment sessions (their rings and compressor state), each one's rows,
-    // the total rows and the lossy routing; the layer stands in the vector's index. A slot holding (void*)-1 marks
-    // a key whose capture failed once: that layer runs as launched.
+    // The key is what a capture bakes: the segment sessions (their rings and compressor state), each one's rows and
+    // whether --short-text-guard bars them, the total rows and the lossy routing; the layer stands in the vector's
+    // index. A slot holding (void*)-1 marks a key whose capture failed once: that layer runs as launched.
     std::vector<std::pair<std::vector<uint64_t>, std::vector<cudaGraphExec_t>>> batch_g;
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
     // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
@@ -152,6 +152,7 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    int window_limit(int64_t pos) const override { return m_.tiers().short_text_guard ? short_text_window_limit(pos) : 0; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
