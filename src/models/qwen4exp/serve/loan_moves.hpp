@@ -149,6 +149,10 @@ inline uint64_t own_floor(int64_t reserve_mib, bool explicit_reserve, bool one_c
     return ((uint64_t) (reserve_mib > 0 ? reserve_mib : 0) << 20) + own_headroom(slots, tokens, chunk);
 }
 
+/// The shallow ring's slots: the depth a read beside decoding slots streams at, and the one a single chunk's own buffers
+/// take where the full depth does not fit.
+inline constexpr int kOwnShallowRing = 64;
+
 /// How a read takes buffers of its own: at the full ring depth, at the shallow one, or not at all (it lends cache slots).
 /// `need_shallow` is 0 where the shallow ring is not the read's to take.
 enum class OwnFit { None, Full, Shallow };
